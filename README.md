@@ -1,23 +1,4 @@
-<h1 align="center">tdy</h1>
-
-<div align="center">
-
-```
-           \
-            \
-             \
-              \
-             _===_    *
-            /|||||\  · +
-           /|||||||\  ·
-           '"""""""' .
-
-         ▀█▀  █▀▄  █ █
-          █   █ █  ▀▄▀
-          ▀   █▄▀   █
-```
-
-</div>
+<p align="center"><img src="assets/logo.svg" alt="tdy" width="240"></p>
 
 <p align="center">A macOS storage analyzer for the terminal that shows what actually eats your disk — with an AI chat next to it to help you clean it safely.</p>
 
