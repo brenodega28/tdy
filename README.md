@@ -1,4 +1,4 @@
-<h1 align="center">tuidy (<code>tdy</code>)</h1>
+<h1 align="center">tdy</h1>
 
 <p align="center">A macOS storage analyzer for the terminal that shows what actually eats your disk — with an AI chat next to it to help you clean it safely.</p>
 
@@ -33,8 +33,8 @@
 There are no prebuilt releases yet, so build from source for now:
 
 ```sh
-git clone https://github.com/brenodega28/tuidy.git
-cd tuidy
+git clone https://github.com/brenodega28/tdy.git
+cd tdy
 cargo install --path .
 ```
 

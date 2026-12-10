@@ -1,5 +1,5 @@
 [package]
-name = "tuidy"
+name = "tdy"
 version = "0.1.0"
 edition = "2024"
 description = "macOS storage space analyzer TUI with AI-powered cleanup recommendations via Antigravity or Claude Code"

@@ -939,6 +939,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "tdy"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "crossterm",
+ "dirs",
+ "libc",
+ "plist",
+ "ratatui",
+ "rayon",
+ "serde",
+ "serde_json",
+ "walkdir",
+ "which",
+]
+
+[[package]]
 name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -986,25 +1005,6 @@ checksum = "7e689342a48d2ea927c87ea50cabf8594854bf940e9310208848d680d668ed85"
 dependencies = [
  "num-conv",
  "time-core",
-]
-
-[[package]]
-name = "tuidy"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "crossterm",
- "dirs",
- "libc",
- "plist",
- "ratatui",
- "rayon",
- "serde",
- "serde_json",
- "walkdir",
- "which",
 ]
 
 [[package]]
