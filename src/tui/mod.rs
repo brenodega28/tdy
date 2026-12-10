@@ -127,18 +127,31 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
 
             // Focus AI input / actions / explorer by click region
             if rect_contains(app.hitboxes.ai_input_area, col, row) {
-                app.focus = FocusPane::AiInput;
-                app.filter_mode = false;
+                app.focus_ai_input();
             } else if app.hitboxes.ai_actions_area.height > 0
                 && rect_contains(app.hitboxes.ai_actions_area, col, row)
             {
                 app.focus = FocusPane::AiActions;
                 app.filter_mode = false;
             } else if rect_contains(app.hitboxes.ai_panel_area, col, row) {
-                app.focus = FocusPane::AiInput;
-                app.filter_mode = false;
+                app.focus_ai_input();
             } else if rect_contains(app.hitboxes.explorer_area, col, row) {
                 app.focus = FocusPane::Explorer;
+                if app.active_tab == ActiveTab::Folders
+                    && app.hitboxes.folder_rows_area.height > 0
+                    && rect_contains(app.hitboxes.folder_rows_area, col, row)
+                {
+                    let clicked = app.folder_table_state.offset()
+                        + (row - app.hitboxes.folder_rows_area.y) as usize;
+                    let len = app.visible_folder_rows().len();
+                    if clicked < len {
+                        if clicked == app.folder_selected {
+                            app.toggle_selected_folder();
+                        } else {
+                            app.folder_selected = clicked;
+                        }
+                    }
+                }
             }
         }
         MouseEventKind::ScrollUp => {
@@ -244,50 +257,54 @@ fn handle_key(app: &mut App, key: KeyEvent) {
 
     // Focus-specific handling for AI Chat Input
     if app.focus == FocusPane::AiInput {
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            match key.code {
-                KeyCode::Char('x') => {
-                    app.request_execute_checked();
-                    return;
+        if app.ai_chat_disabled() {
+            app.focus = FocusPane::Explorer;
+        } else {
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                match key.code {
+                    KeyCode::Char('x') => {
+                        app.request_execute_checked();
+                        return;
+                    }
+                    KeyCode::Char('u') => {
+                        app.chat_input.clear();
+                        return;
+                    }
+                    _ => {}
                 }
-                KeyCode::Char('u') => {
-                    app.chat_input.clear();
-                    return;
+            }
+            match key.code {
+                KeyCode::Esc => {
+                    app.focus = FocusPane::Explorer;
+                }
+                KeyCode::Tab => {
+                    app.cycle_focus();
+                }
+                KeyCode::BackTab => {
+                    app.focus = FocusPane::Explorer;
+                }
+                KeyCode::Enter => {
+                    app.submit_chat_input();
+                }
+                KeyCode::Backspace => {
+                    app.chat_input.pop();
+                }
+                KeyCode::Up => {
+                    if !app.ai_actions.is_empty() {
+                        app.focus = FocusPane::AiActions;
+                    } else {
+                        app.scroll_chat(-3);
+                    }
+                }
+                KeyCode::PageUp => app.scroll_chat(-6),
+                KeyCode::PageDown => app.scroll_chat(6),
+                KeyCode::Char(c) => {
+                    app.chat_input.push(c);
                 }
                 _ => {}
             }
+            return;
         }
-        match key.code {
-            KeyCode::Esc => {
-                app.focus = FocusPane::Explorer;
-            }
-            KeyCode::Tab => {
-                app.cycle_focus();
-            }
-            KeyCode::BackTab => {
-                app.focus = FocusPane::Explorer;
-            }
-            KeyCode::Enter => {
-                app.submit_chat_input();
-            }
-            KeyCode::Backspace => {
-                app.chat_input.pop();
-            }
-            KeyCode::Up => {
-                if !app.ai_actions.is_empty() {
-                    app.focus = FocusPane::AiActions;
-                } else {
-                    app.scroll_chat(-3);
-                }
-            }
-            KeyCode::PageUp => app.scroll_chat(-6),
-            KeyCode::PageDown => app.scroll_chat(6),
-            KeyCode::Char(c) => {
-                app.chat_input.push(c);
-            }
-            _ => {}
-        }
-        return;
     }
 
     // Focus-specific handling for AI Suggested Commands
@@ -297,7 +314,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             KeyCode::Char('?') => app.modal = ModalState::Help,
             KeyCode::Esc | KeyCode::BackTab => app.focus = FocusPane::Explorer,
             KeyCode::Tab => app.cycle_focus(),
-            KeyCode::Char('i') => app.focus = FocusPane::AiInput,
+            KeyCode::Char('i') => app.focus_ai_input(),
             KeyCode::Char('a') => app.send_quick_audit(),
             KeyCode::Char('H') => app.cycle_harness(),
             KeyCode::Up | KeyCode::Char('k') => app.move_ai_action_selection(-1),
@@ -347,7 +364,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
 
         // Focus AI chat panel
         KeyCode::Tab => app.cycle_focus(),
-        KeyCode::Char('i') => app.focus = FocusPane::AiInput,
+        KeyCode::Char('i') => app.focus_ai_input(),
         KeyCode::Char('a') => app.send_quick_audit(),
         KeyCode::Char('H') => app.cycle_harness(),
 
@@ -374,12 +391,15 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             app.request_delete_selected_app();
         }
 
-        // Big Folders drill-down
-        KeyCode::Enter | KeyCode::Char('l') if app.active_tab == ActiveTab::Folders => {
-            app.drill_into_selected_folder();
+        // Big Folders nested tree expand/collapse
+        KeyCode::Enter | KeyCode::Char(' ') if app.active_tab == ActiveTab::Folders => {
+            app.toggle_selected_folder();
+        }
+        KeyCode::Char('l') if app.active_tab == ActiveTab::Folders => {
+            app.expand_selected_folder();
         }
         KeyCode::Backspace | KeyCode::Char('h') if app.active_tab == ActiveTab::Folders => {
-            app.pop_folder();
+            app.collapse_or_parent_folder();
         }
 
         // Caches tab clear action

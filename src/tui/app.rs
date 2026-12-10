@@ -5,15 +5,16 @@ use crate::executor::{
 use crate::format::{format_bytes, shorten_home};
 use crate::harness::{
     ChatContextMessage, ChatTurnResponse, CleanupAction, DetectedHarness, HarnessKind,
-    HarnessPreference, RiskLevel, detect_harnesses, resolve_harness,
+    HarnessPreference, INITIAL_SUGGESTIONS_PROMPT, RiskLevel, detect_harnesses, resolve_harness,
 };
 use crate::scanner::{
     AppEntry, CacheEntry, DiskOverview, FolderEntry, ScanReport, ScanStage, get_disk_overview,
     run_full_scan, scan_folder_children,
 };
 use ratatui::layout::Rect;
+use ratatui::widgets::TableState;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -130,6 +131,7 @@ pub enum ModalState {
 #[derive(Debug, Default, Clone)]
 pub struct UiHitboxes {
     pub explorer_area: Rect,
+    pub folder_rows_area: Rect,
     pub ai_panel_area: Rect,
     pub ai_input_area: Rect,
     pub ai_actions_area: Rect,
@@ -147,6 +149,7 @@ pub enum BgEvent {
     FolderLoaded {
         path: PathBuf,
         entries: Vec<FolderEntry>,
+        generation: u64,
     },
     ChatFinished(Result<ChatTurnResponse, String>),
     ExecProgress {
@@ -171,10 +174,17 @@ pub enum BgEvent {
     },
 }
 
-pub struct FolderFrame {
-    pub path: PathBuf,
-    pub entries: Vec<FolderEntry>,
-    pub selected: usize,
+#[derive(Debug, Clone)]
+pub struct FolderTreeRow {
+    pub entry: FolderEntry,
+    pub depth: usize,
+    pub is_expanded: bool,
+    pub is_loading: bool,
+    pub is_last_sibling: bool,
+    pub ancestor_has_next: Vec<bool>,
+    pub parent_total_bytes: u64,
+    pub sibling_max_bytes: u64,
+    pub parent_path: PathBuf,
 }
 
 pub struct App {
@@ -192,6 +202,7 @@ pub struct App {
     pub scanning: bool,
     pub scan_stage: String,
     pub scan_error: Option<String>,
+    pub scan_generation: u64,
     pub cancel_flag: Arc<AtomicBool>,
 
     // Apps tab state
@@ -200,10 +211,13 @@ pub struct App {
     pub filter_mode: bool,
     pub filter_query: String,
 
-    // Folders tab state
-    pub folder_stack: Vec<FolderFrame>,
+    // Folders tab state (nested tree view)
+    pub folder_root: Option<PathBuf>,
     pub folder_cache: HashMap<PathBuf, Vec<FolderEntry>>,
-    pub folder_loading: bool,
+    pub expanded_folders: HashSet<PathBuf>,
+    pub folder_loading: HashSet<PathBuf>,
+    pub folder_selected: usize,
+    pub folder_table_state: TableState,
 
     // Caches tab state
     pub cache_selected: usize,
@@ -214,6 +228,8 @@ pub struct App {
     pub chat_scroll: u16,
     pub chat_auto_scroll: bool,
     pub ai_loading: bool,
+    pub ai_loading_label: Option<String>,
+    pub initial_audit_triggered: bool,
     pub ai_actions: Vec<CleanupAction>,
     pub ai_action_selected: usize,
     pub checked_actions: HashSet<String>,
@@ -253,7 +269,7 @@ impl App {
 
         let welcome = match detected_harnesses.get(active_harness_idx) {
             Some(h) => format!(
-                "Hi! I'm connected via {}. Tell me what you want to clean or ask what's using your space — I'll suggest commands and run the ones you approve.\n\nTry: \"Free up 15 GB safely\" or press [a] for a quick audit.",
+                "Hi! I'm connected via {}. Once the initial scan finishes, I'll review your storage and suggest cleanup opportunities (unused apps, stale or unusual folders, Trash, caches, and more).\n\nYou can also ask me anything or press [a] for a fresh audit anytime.",
                 h.kind.display_name()
             ),
             None => "No AI harness (`agy` or `claude`) detected in PATH. Install Antigravity CLI or Claude Code to chat with AI here.".to_string(),
@@ -271,14 +287,18 @@ impl App {
             scanning: false,
             scan_stage: "Starting scan...".to_string(),
             scan_error: None,
+            scan_generation: 0,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             app_selected: 0,
             app_sort: AppSort::Total,
             filter_mode: false,
             filter_query: String::new(),
-            folder_stack: Vec::new(),
+            folder_root: None,
             folder_cache: HashMap::new(),
-            folder_loading: false,
+            expanded_folders: HashSet::new(),
+            folder_loading: HashSet::new(),
+            folder_selected: 0,
+            folder_table_state: TableState::default(),
             cache_selected: 0,
             chat_messages: vec![ChatMessage {
                 role: ChatRole::Assistant,
@@ -288,6 +308,8 @@ impl App {
             chat_scroll: 0,
             chat_auto_scroll: true,
             ai_loading: false,
+            ai_loading_label: None,
+            initial_audit_triggered: false,
             ai_actions: Vec::new(),
             ai_action_selected: 0,
             checked_actions: HashSet::new(),
@@ -325,7 +347,42 @@ impl App {
         }
     }
 
+    pub fn ai_chat_disabled(&self) -> bool {
+        self.scanning || self.ai_loading
+    }
+
+    pub fn ai_chat_disabled_reason(&self) -> &'static str {
+        if self.scanning {
+            "Scanning storage — AI chat is disabled until analysis completes."
+        } else {
+            "AI is analyzing — chat is disabled until the response finishes."
+        }
+    }
+
+    pub fn focus_ai_input(&mut self) {
+        if self.ai_chat_disabled() {
+            if self.focus == FocusPane::AiInput {
+                self.focus = FocusPane::Explorer;
+            }
+            self.toast = Some(self.ai_chat_disabled_reason().to_string());
+            return;
+        }
+        self.focus = FocusPane::AiInput;
+        self.filter_mode = false;
+    }
+
     pub fn cycle_focus(&mut self) {
+        if self.ai_chat_disabled() {
+            self.focus = match self.focus {
+                FocusPane::Explorer if !self.ai_actions.is_empty() => FocusPane::AiActions,
+                FocusPane::AiActions => FocusPane::Explorer,
+                _ => {
+                    self.toast = Some(self.ai_chat_disabled_reason().to_string());
+                    FocusPane::Explorer
+                }
+            };
+            return;
+        }
         self.focus = match self.focus {
             FocusPane::Explorer => FocusPane::AiInput,
             FocusPane::AiInput => {
@@ -356,7 +413,11 @@ impl App {
         }
         self.cancel_flag.store(false, Ordering::Relaxed);
         self.scanning = true;
+        if self.focus == FocusPane::AiInput {
+            self.focus = FocusPane::Explorer;
+        }
         self.scan_error = None;
+        self.scan_generation = self.scan_generation.wrapping_add(1);
         self.scan_stage = "Starting macOS storage scan...".to_string();
         self.disk_override = None;
 
@@ -393,19 +454,15 @@ impl App {
                     shorten_home(&a.bundle_path)
                 )
             }),
-            ActiveTab::Folders => self
-                .folder_stack
-                .last()
-                .and_then(|f| f.entries.get(f.selected))
-                .map(|e| {
-                    format!(
-                        "Tab: Big Folders | Selected {}: {} ({}, {} files)",
-                        if e.is_dir { "Folder" } else { "File" },
-                        shorten_home(&e.path),
-                        format_bytes(e.bytes),
-                        e.file_count
-                    )
-                }),
+            ActiveTab::Folders => self.selected_folder_entry().map(|e| {
+                format!(
+                    "Tab: Big Folders | Selected {}: {} ({}, {} files)",
+                    if e.is_dir { "Folder" } else { "File" },
+                    shorten_home(&e.path),
+                    format_bytes(e.bytes),
+                    e.file_count
+                )
+            }),
             ActiveTab::Caches => self
                 .report
                 .as_ref()
@@ -423,13 +480,32 @@ impl App {
     }
 
     pub fn send_quick_audit(&mut self) {
+        if self.ai_chat_disabled() {
+            self.toast = Some(self.ai_chat_disabled_reason().to_string());
+            return;
+        }
         self.send_chat_message(
             "Summarize what is using the most space on my Mac and suggest the highest-impact safe cleanup commands to run."
                 .to_string(),
         );
     }
 
+    pub fn request_initial_suggestions(&mut self) {
+        if self.ai_loading || self.active_harness().is_none() {
+            return;
+        }
+        self.spawn_ai_chat_request(
+            INITIAL_SUGGESTIONS_PROMPT.to_string(),
+            false,
+            Some("analyzing scan for cleanup suggestions...".to_string()),
+        );
+    }
+
     pub fn submit_chat_input(&mut self) {
+        if self.ai_chat_disabled() {
+            self.toast = Some(self.ai_chat_disabled_reason().to_string());
+            return;
+        }
         let msg = self.chat_input.trim().to_string();
         if msg.is_empty() {
             return;
@@ -452,11 +528,19 @@ impl App {
     }
 
     pub fn send_chat_message(&mut self, user_message: String) {
-        if self.ai_loading {
-            self.toast = Some("AI is still responding — please wait a moment.".to_string());
+        if self.ai_chat_disabled() {
+            self.toast = Some(self.ai_chat_disabled_reason().to_string());
             return;
         }
+        self.spawn_ai_chat_request(user_message, true, None);
+    }
 
+    fn spawn_ai_chat_request(
+        &mut self,
+        prompt_message: String,
+        push_user_bubble: bool,
+        loading_label: Option<String>,
+    ) {
         let history: Vec<ChatContextMessage> = self
             .chat_messages
             .iter()
@@ -470,12 +554,18 @@ impl App {
             })
             .collect();
 
-        self.chat_messages.push(ChatMessage {
-            role: ChatRole::User,
-            text: user_message.clone(),
-        });
+        if push_user_bubble {
+            self.chat_messages.push(ChatMessage {
+                role: ChatRole::User,
+                text: prompt_message.clone(),
+            });
+        }
         self.chat_auto_scroll = true;
         self.ai_loading = true;
+        self.ai_loading_label = loading_label;
+        if self.focus == FocusPane::AiInput {
+            self.focus = FocusPane::Explorer;
+        }
         self.toast = None;
 
         let pref = match self.active_harness().map(|h| h.kind) {
@@ -484,7 +574,11 @@ impl App {
             None => HarnessPreference::Auto,
         };
         let report = self.report.clone();
-        let selected_ctx = self.selected_item_context();
+        let selected_ctx = if push_user_bubble {
+            self.selected_item_context()
+        } else {
+            None
+        };
         let model = self.model.clone();
         let tx = self.tx.clone();
 
@@ -495,7 +589,7 @@ impl App {
                         report.as_ref(),
                         selected_ctx.as_deref(),
                         &history,
-                        &user_message,
+                        &prompt_message,
                         model.as_deref(),
                     )
                 })
@@ -661,32 +755,56 @@ impl App {
                     let root_path = report.scan_root.clone();
                     let root_entries = report.folders.clone();
                     self.folder_cache.clear();
-                    self.folder_cache
-                        .insert(root_path.clone(), root_entries.clone());
-                    self.folder_stack = vec![FolderFrame {
-                        path: root_path,
-                        entries: root_entries,
-                        selected: 0,
-                    }];
+                    self.expanded_folders.clear();
+                    self.folder_loading.clear();
+                    self.folder_cache.insert(root_path.clone(), root_entries);
+                    self.folder_root = Some(root_path);
+                    self.folder_selected = 0;
+                    self.folder_table_state = TableState::default();
                     self.app_selected = 0;
                     self.cache_selected = 0;
                     self.report = Some(report);
+
+                    if !self.initial_audit_triggered {
+                        self.initial_audit_triggered = true;
+                        self.request_initial_suggestions();
+                    }
                 }
                 BgEvent::ScanFinished(Err(err)) => {
                     self.scanning = false;
                     self.scan_error = Some(err);
                 }
-                BgEvent::FolderLoaded { path, entries } => {
-                    self.folder_loading = false;
-                    self.folder_cache.insert(path.clone(), entries.clone());
-                    self.folder_stack.push(FolderFrame {
-                        path,
-                        entries,
-                        selected: 0,
-                    });
+                BgEvent::FolderLoaded {
+                    path,
+                    entries,
+                    generation,
+                } => {
+                    if generation != self.scan_generation {
+                        continue;
+                    }
+                    self.folder_loading.remove(&path);
+                    let selected_path = self.selected_folder_entry().map(|e| e.path);
+                    if entries.is_empty() {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| shorten_home(&path));
+                        self.folder_cache.insert(path, entries);
+                        self.toast = Some(format!("{} is empty or inaccessible", name));
+                    } else {
+                        self.folder_cache.insert(path.clone(), entries);
+                        self.expanded_folders.insert(path);
+                        if let Some(sel_path) = selected_path {
+                            let rows = self.visible_folder_rows();
+                            if let Some(idx) = rows.iter().position(|r| r.entry.path == sel_path) {
+                                self.folder_selected = idx;
+                            }
+                        }
+                    }
                 }
                 BgEvent::ChatFinished(Ok(turn)) => {
                     self.ai_loading = false;
+                    self.ai_loading_label = None;
                     self.chat_messages.push(ChatMessage {
                         role: ChatRole::Assistant,
                         text: turn.reply,
@@ -713,6 +831,7 @@ impl App {
                 }
                 BgEvent::ChatFinished(Err(err)) => {
                     self.ai_loading = false;
+                    self.ai_loading_label = None;
                     self.chat_messages.push(ChatMessage {
                         role: ChatRole::System,
                         text: format!("AI error: {}", err),
@@ -934,52 +1053,121 @@ impl App {
         apps
     }
 
-    pub fn current_folder_frame(&self) -> Option<&FolderFrame> {
-        self.folder_stack.last()
+    pub fn visible_folder_rows(&self) -> Vec<FolderTreeRow> {
+        let Some(root) = &self.folder_root else {
+            return Vec::new();
+        };
+        let Some(root_entries) = self.folder_cache.get(root) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut ancestor_has_next = Vec::new();
+        flatten_folder_tree(
+            root,
+            root_entries,
+            &self.folder_cache,
+            &self.expanded_folders,
+            &self.folder_loading,
+            0,
+            &mut ancestor_has_next,
+            &mut out,
+        );
+        out
     }
 
-    pub fn drill_into_selected_folder(&mut self) {
-        if self.folder_loading {
+    pub fn folder_root_total_bytes(&self) -> u64 {
+        self.folder_root
+            .as_ref()
+            .and_then(|root| self.folder_cache.get(root))
+            .map(|entries| entries.iter().map(|e| e.bytes).sum())
+            .unwrap_or(0)
+    }
+
+    pub fn selected_folder_entry(&self) -> Option<FolderEntry> {
+        let rows = self.visible_folder_rows();
+        rows.get(self.folder_selected).map(|r| r.entry.clone())
+    }
+
+    pub fn toggle_selected_folder(&mut self) {
+        let rows = self.visible_folder_rows();
+        let Some(row) = rows.get(self.folder_selected).cloned() else {
             return;
-        }
-        let target = {
-            let Some(frame) = self.folder_stack.last() else {
-                return;
-            };
-            let Some(entry) = frame.entries.get(frame.selected) else {
-                return;
-            };
-            if !entry.is_dir {
-                self.toast = Some(format!("{} is a file (press o to reveal in Finder)", entry.name));
-                return;
-            }
-            entry.path.clone()
         };
+        if !row.entry.is_dir {
+            self.toast = Some(format!(
+                "{} is a file (press o to reveal in Finder)",
+                row.entry.name
+            ));
+            return;
+        }
+        if row.is_expanded {
+            self.expanded_folders.remove(&row.entry.path);
+            return;
+        }
+        self.expand_folder_path(row.entry.path, row.entry.name);
+    }
 
-        if let Some(cached) = self.folder_cache.get(&target).cloned() {
-            self.folder_stack.push(FolderFrame {
-                path: target,
-                entries: cached,
-                selected: 0,
-            });
+    pub fn expand_selected_folder(&mut self) {
+        let rows = self.visible_folder_rows();
+        let Some(row) = rows.get(self.folder_selected).cloned() else {
+            return;
+        };
+        if !row.entry.is_dir {
+            self.toast = Some(format!(
+                "{} is a file (press o to reveal in Finder)",
+                row.entry.name
+            ));
+            return;
+        }
+        if row.is_expanded {
+            if self.folder_selected + 1 < rows.len() {
+                self.folder_selected += 1;
+            }
+            return;
+        }
+        self.expand_folder_path(row.entry.path, row.entry.name);
+    }
+
+    fn expand_folder_path(&mut self, target: PathBuf, name: String) {
+        if self.folder_loading.contains(&target) {
+            return;
+        }
+        if let Some(cached) = self.folder_cache.get(&target) {
+            if cached.is_empty() {
+                self.toast = Some(format!("{} is empty or inaccessible", name));
+            } else {
+                self.expanded_folders.insert(target);
+            }
             return;
         }
 
-        self.folder_loading = true;
+        self.folder_loading.insert(target.clone());
         let tx = self.tx.clone();
         let cancel = self.cancel_flag.clone();
+        let generation = self.scan_generation;
         thread::spawn(move || {
             let entries = scan_folder_children(&target, &cancel);
             let _ = tx.send(BgEvent::FolderLoaded {
                 path: target,
                 entries,
+                generation,
             });
         });
     }
 
-    pub fn pop_folder(&mut self) {
-        if self.folder_stack.len() > 1 {
-            self.folder_stack.pop();
+    pub fn collapse_or_parent_folder(&mut self) {
+        let rows = self.visible_folder_rows();
+        let Some(row) = rows.get(self.folder_selected).cloned() else {
+            return;
+        };
+        if row.is_expanded {
+            self.expanded_folders.remove(&row.entry.path);
+            return;
+        }
+        if row.depth > 0
+            && let Some(parent_idx) = rows.iter().position(|r| r.entry.path == row.parent_path)
+        {
+            self.folder_selected = parent_idx;
         }
     }
 
@@ -990,10 +1178,8 @@ impl App {
                 self.app_selected = clamp_move(self.app_selected, len, delta);
             }
             ActiveTab::Folders => {
-                if let Some(frame) = self.folder_stack.last_mut() {
-                    let len = frame.entries.len();
-                    frame.selected = clamp_move(frame.selected, len, delta);
-                }
+                let len = self.visible_folder_rows().len();
+                self.folder_selected = clamp_move(self.folder_selected, len, delta);
             }
             ActiveTab::Caches => {
                 let len = self.report.as_ref().map(|r| r.caches.len()).unwrap_or(0);
@@ -1047,11 +1233,7 @@ impl App {
                 .visible_apps()
                 .get(self.app_selected)
                 .map(|a| a.bundle_path.clone()),
-            ActiveTab::Folders => self
-                .folder_stack
-                .last()
-                .and_then(|f| f.entries.get(f.selected))
-                .map(|e| e.path.clone()),
+            ActiveTab::Folders => self.selected_folder_entry().map(|e| e.path),
             ActiveTab::Caches => self
                 .report
                 .as_ref()
@@ -1072,10 +1254,212 @@ impl App {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn flatten_folder_tree(
+    parent_path: &Path,
+    entries: &[FolderEntry],
+    cache: &HashMap<PathBuf, Vec<FolderEntry>>,
+    expanded: &HashSet<PathBuf>,
+    loading: &HashSet<PathBuf>,
+    depth: usize,
+    ancestor_has_next: &mut Vec<bool>,
+    out: &mut Vec<FolderTreeRow>,
+) {
+    let parent_total = entries.iter().map(|e| e.bytes).sum::<u64>().max(1);
+    let sibling_max = entries.iter().map(|e| e.bytes).max().unwrap_or(1).max(1);
+    let count = entries.len();
+
+    for (idx, entry) in entries.iter().enumerate() {
+        let is_last = idx + 1 == count;
+        let is_loading = entry.is_dir && loading.contains(&entry.path);
+        let is_expanded = entry.is_dir
+            && expanded.contains(&entry.path)
+            && cache.get(&entry.path).is_some_and(|c| !c.is_empty());
+
+        out.push(FolderTreeRow {
+            entry: entry.clone(),
+            depth,
+            is_expanded,
+            is_loading,
+            is_last_sibling: is_last,
+            ancestor_has_next: ancestor_has_next.clone(),
+            parent_total_bytes: parent_total,
+            sibling_max_bytes: sibling_max,
+            parent_path: parent_path.to_path_buf(),
+        });
+
+        if is_expanded
+            && let Some(children) = cache.get(&entry.path)
+        {
+            if depth >= 1 {
+                ancestor_has_next.push(!is_last);
+            }
+            flatten_folder_tree(
+                &entry.path,
+                children,
+                cache,
+                expanded,
+                loading,
+                depth + 1,
+                ancestor_has_next,
+                out,
+            );
+            if depth >= 1 {
+                ancestor_has_next.pop();
+            }
+        }
+    }
+}
+
 fn clamp_move(cur: usize, len: usize, delta: isize) -> usize {
     if len == 0 {
         return 0;
     }
     let next = (cur as isize + delta).clamp(0, (len - 1) as isize);
     next as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(path: &str, bytes: u64) -> FolderEntry {
+        let p = PathBuf::from(path);
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        FolderEntry {
+            name,
+            path: p,
+            bytes,
+            file_count: 10,
+            is_dir: true,
+            last_modified_days: None,
+        }
+    }
+
+    fn file(path: &str, bytes: u64) -> FolderEntry {
+        let p = PathBuf::from(path);
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        FolderEntry {
+            name,
+            path: p,
+            bytes,
+            file_count: 1,
+            is_dir: false,
+            last_modified_days: None,
+        }
+    }
+
+    #[test]
+    fn flattens_nested_expanded_folders_with_tree_guides() {
+        let root = PathBuf::from("/root");
+        let mut cache = HashMap::new();
+        cache.insert(
+            root.clone(),
+            vec![dir("/root/Library", 1000), dir("/root/Downloads", 200)],
+        );
+        cache.insert(
+            PathBuf::from("/root/Library"),
+            vec![
+                dir("/root/Library/AppSupport", 600),
+                dir("/root/Library/Caches", 400),
+            ],
+        );
+        cache.insert(
+            PathBuf::from("/root/Library/AppSupport"),
+            vec![dir("/root/Library/AppSupport/Google", 500), file("/root/Library/AppSupport/db", 100)],
+        );
+        cache.insert(
+            PathBuf::from("/root/Library/Caches"),
+            vec![file("/root/Library/Caches/pkg.tar", 400)],
+        );
+
+        let mut expanded = HashSet::new();
+        expanded.insert(PathBuf::from("/root/Library"));
+        expanded.insert(PathBuf::from("/root/Library/AppSupport"));
+        expanded.insert(PathBuf::from("/root/Library/Caches"));
+
+        let loading = HashSet::new();
+        let mut out = Vec::new();
+        let mut anc = Vec::new();
+        flatten_folder_tree(
+            &root,
+            &cache[&root],
+            &cache,
+            &expanded,
+            &loading,
+            0,
+            &mut anc,
+            &mut out,
+        );
+
+        let names: Vec<(&str, usize, bool, Vec<bool>)> = out
+            .iter()
+            .map(|r| {
+                (
+                    r.entry.name.as_str(),
+                    r.depth,
+                    r.is_last_sibling,
+                    r.ancestor_has_next.clone(),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            names,
+            vec![
+                ("Library", 0, false, vec![]),
+                ("AppSupport", 1, false, vec![]),
+                ("Google", 2, false, vec![true]),
+                ("db", 2, true, vec![true]),
+                ("Caches", 1, true, vec![]),
+                ("pkg.tar", 2, true, vec![false]),
+                ("Downloads", 0, true, vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    fn collapsing_parent_hides_nested_descendants() {
+        let root = PathBuf::from("/root");
+        let mut cache = HashMap::new();
+        cache.insert(
+            root.clone(),
+            vec![dir("/root/Library", 1000), dir("/root/Downloads", 200)],
+        );
+        cache.insert(
+            PathBuf::from("/root/Library"),
+            vec![dir("/root/Library/AppSupport", 600)],
+        );
+        cache.insert(
+            PathBuf::from("/root/Library/AppSupport"),
+            vec![file("/root/Library/AppSupport/db", 100)],
+        );
+
+        // AppSupport is in expanded set, but Library is collapsed
+        let mut expanded = HashSet::new();
+        expanded.insert(PathBuf::from("/root/Library/AppSupport"));
+
+        let loading = HashSet::new();
+        let mut out = Vec::new();
+        let mut anc = Vec::new();
+        flatten_folder_tree(
+            &root,
+            &cache[&root],
+            &cache,
+            &expanded,
+            &loading,
+            0,
+            &mut anc,
+            &mut out,
+        );
+
+        let names: Vec<&str> = out.iter().map(|r| r.entry.name.as_str()).collect();
+        assert_eq!(names, vec!["Library", "Downloads"]);
+    }
 }

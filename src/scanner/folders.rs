@@ -1,4 +1,4 @@
-use crate::scanner::disk::path_disk_usage;
+use crate::scanner::disk::{days_since_modified, path_disk_usage};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -11,6 +11,8 @@ pub struct FolderEntry {
     pub bytes: u64,
     pub file_count: u64,
     pub is_dir: bool,
+    #[serde(default)]
+    pub last_modified_days: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,12 +258,14 @@ pub fn scan_folder_children(root: &Path, cancel: &AtomicBool) -> Vec<FolderEntry
             if bytes == 0 {
                 return None;
             }
+            let last_modified_days = days_since_modified(&path);
             Some(FolderEntry {
                 name,
                 path,
                 bytes,
                 file_count,
                 is_dir,
+                last_modified_days,
             })
         })
         .collect();

@@ -114,3 +114,10 @@ pub fn path_disk_usage(path: &Path, cancel: &AtomicBool) -> (u64, u64) {
 
     (total_bytes, file_count)
 }
+
+/// Return whole days elapsed since `path` was last modified, if readable.
+pub fn days_since_modified(path: &Path) -> Option<u64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let elapsed = modified.elapsed().ok()?;
+    Some(elapsed.as_secs() / 86_400)
+}

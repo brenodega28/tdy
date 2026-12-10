@@ -1,4 +1,4 @@
-use crate::scanner::disk::path_disk_usage;
+use crate::scanner::disk::{days_since_modified, path_disk_usage};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -70,6 +70,8 @@ pub struct AppEntry {
     pub cache_bytes: u64,
     pub total_bytes: u64,
     pub locations: Vec<AppLocation>,
+    #[serde(default)]
+    pub last_modified_days: Option<u64>,
 }
 
 struct DiscoveredApp {
@@ -166,6 +168,10 @@ pub fn scan_apps(cancel: &AtomicBool) -> Vec<AppEntry> {
             }
 
             locations.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+            let last_modified_days = locations
+                .iter()
+                .filter_map(|loc| days_since_modified(&loc.path))
+                .min();
             let total_bytes = bundle_bytes
                 .saturating_add(support_bytes)
                 .saturating_add(cache_bytes);
@@ -180,6 +186,7 @@ pub fn scan_apps(cancel: &AtomicBool) -> Vec<AppEntry> {
                 cache_bytes,
                 total_bytes,
                 locations,
+                last_modified_days,
             })
         })
         .collect();

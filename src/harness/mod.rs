@@ -409,6 +409,28 @@ impl AiHarness for ClaudeHarness {
     }
 }
 
+pub const INITIAL_SUGGESTIONS_PROMPT: &str = "\
+The initial macOS storage scan just finished. Proactively review the scan telemetry and suggest \
+concrete things the user can clean up or investigate, specifically looking for:
+- Trash (if non-empty) and large regenerable developer/system caches
+- Potentially unused or rarely used apps (e.g., large apps with old last-active timestamps or heavy caches)
+- Unused/stale folders, old downloads, or leftover/orphaned directories
+- Strange, unexpected, or unusually large folders in the user's home directory or ~/Library
+
+Organize `reply` into concise, scannable bullet points citing specific names and sizes, and populate \
+`actions` with concrete commands the user can approve (mark regenerable caches `safe`, Trash/stale \
+folders/simulators `moderate`, and uninstalling apps or deleting user/unfamiliar folders `destructive`). \
+Never mark deleting ambiguous or unfamiliar folders as `safe`.";
+
+fn format_age_tag(days: Option<u64>, label: &str) -> String {
+    match days {
+        Some(0) => format!(" | {}=today", label),
+        Some(1) => format!(" | {}=1d ago", label),
+        Some(d) => format!(" | {}={}d ago", label, d),
+        None => String::new(),
+    }
+}
+
 fn append_scan_telemetry(out: &mut String, report: &ScanReport) {
     out.push_str(&format!(
         "## Disk Overview ({})\n- Total: {} ({} bytes)\n- Used: {} ({:.1}%)\n- Available: {}\n\n",
@@ -423,13 +445,14 @@ fn append_scan_telemetry(out: &mut String, report: &ScanReport) {
     out.push_str("## Top macOS Applications (with ~/Library data & caches)\n");
     for app in report.apps.iter().take(20) {
         out.push_str(&format!(
-            "- {} | total={} ({} B) | bundle={} | data={} | cache={} | path={}\n",
+            "- {} | total={} ({} B) | bundle={} | data={} | cache={}{} | path={}\n",
             app.name,
             format_bytes(app.total_bytes),
             app.total_bytes,
             format_bytes(app.bundle_bytes),
             format_bytes(app.support_bytes),
             format_bytes(app.cache_bytes),
+            format_age_tag(app.last_modified_days, "last_active"),
             shorten_home(&app.bundle_path),
         ));
         for loc in app.locations.iter().skip(1).take(3) {
@@ -461,24 +484,26 @@ fn append_scan_telemetry(out: &mut String, report: &ScanReport) {
         "\n## Top Folders under {}\n",
         shorten_home(&report.scan_root)
     ));
-    for folder in report.folders.iter().take(20) {
+    for folder in report.folders.iter().take(25) {
         out.push_str(&format!(
-            "- {} | {} ({} B) | {} files\n",
+            "- {} | {} ({} B) | {} files{}\n",
             shorten_home(&folder.path),
             format_bytes(folder.bytes),
             folder.bytes,
             folder.file_count,
+            format_age_tag(folder.last_modified_days, "modified"),
         ));
     }
 
     if !report.notable_subfolders.is_empty() {
         out.push_str("\n## Notable Large Subfolders\n");
-        for sub in report.notable_subfolders.iter().take(20) {
+        for sub in report.notable_subfolders.iter().take(25) {
             out.push_str(&format!(
-                "- {} | {} ({} B)\n",
+                "- {} | {} ({} B){}\n",
                 shorten_home(&sub.path),
                 format_bytes(sub.bytes),
                 sub.bytes,
+                format_age_tag(sub.last_modified_days, "modified"),
             ));
         }
     }
@@ -771,5 +796,16 @@ mod tests {
         assert!(parsed.reply.contains("16.5 GB"));
         assert_eq!(parsed.actions.len(), 1);
         assert_eq!(parsed.actions[0].command, "npm cache clean --force");
+    }
+
+    #[test]
+    fn formats_age_tags_for_telemetry() {
+        assert_eq!(format_age_tag(Some(0), "last_active"), " | last_active=today");
+        assert_eq!(format_age_tag(Some(1), "modified"), " | modified=1d ago");
+        assert_eq!(
+            format_age_tag(Some(180), "last_active"),
+            " | last_active=180d ago"
+        );
+        assert_eq!(format_age_tag(None, "modified"), "");
     }
 }

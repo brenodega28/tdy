@@ -17,6 +17,7 @@ const HIGHLIGHT_BG: Color = Color::Rgb(30, 50, 70);
 
 pub fn render(f: &mut Frame, app: &mut App) {
     // Reset dynamic button hitboxes each frame
+    app.hitboxes.folder_rows_area = Rect::default();
     app.hitboxes.delete_app_btn = None;
     app.hitboxes.clear_cache_btn = None;
     app.hitboxes.run_ai_btn = None;
@@ -443,11 +444,11 @@ fn render_apps_tab(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-fn render_folders_tab(f: &mut Frame, app: &App, area: Rect) {
+fn render_folders_tab(f: &mut Frame, app: &mut App, area: Rect) {
     let is_focused = app.focus == FocusPane::Explorer;
     let border_color = if is_focused { ACCENT } else { MUTED };
 
-    let Some(frame) = app.current_folder_frame() else {
+    let Some(root_path) = app.folder_root.clone() else {
         let p = Paragraph::new("No folders scanned yet.").block(
             Block::default()
                 .borders(Borders::ALL)
@@ -458,14 +459,10 @@ fn render_folders_tab(f: &mut Frame, app: &App, area: Rect) {
         return;
     };
 
-    let parent_total: u64 = frame.entries.iter().map(|e| e.bytes).sum::<u64>().max(1);
-    let max_bytes = frame
-        .entries
-        .iter()
-        .map(|e| e.bytes)
-        .max()
-        .unwrap_or(1)
-        .max(1);
+    let tree_rows = app.visible_folder_rows();
+    let root_total = app.folder_root_total_bytes();
+    let spinner = app.spinner_char();
+    let name_col_width = area.width.saturating_sub(45).max(16) as usize;
 
     let header = Row::new(vec![
         Cell::from("Name"),
@@ -481,39 +478,118 @@ fn render_folders_tab(f: &mut Frame, app: &App, area: Rect) {
     )
     .bottom_margin(1);
 
-    let rows: Vec<Row> = frame
-        .entries
+    let rows: Vec<Row> = tree_rows
         .iter()
-        .map(|entry| {
-            let pct = (entry.bytes as f64 / parent_total as f64) * 100.0;
-            let ratio = entry.bytes as f64 / max_bytes as f64;
-            let prefix = if entry.is_dir { "▸ " } else { "  " };
-            let name_style = if entry.is_dir {
-                Style::default().fg(Color::White)
+        .map(|row| {
+            let pct = (row.entry.bytes as f64 / row.parent_total_bytes as f64) * 100.0;
+            let ratio = row.entry.bytes as f64 / row.sibling_max_bytes as f64;
+
+            let mut tree_guide = String::new();
+            if row.depth > 0 {
+                for &has_next in &row.ancestor_has_next {
+                    tree_guide.push_str(if has_next { "│ " } else { "  " });
+                }
+                tree_guide.push_str(if row.is_last_sibling { "└─" } else { "├─" });
+            }
+
+            let icon_span = if row.is_loading {
+                Span::styled(
+                    format!("{} ", spinner),
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                )
+            } else if row.entry.is_dir {
+                if row.is_expanded {
+                    Span::styled("▾ ", Style::default().fg(ACCENT))
+                } else {
+                    Span::styled("▸ ", Style::default().fg(Color::Gray))
+                }
+            } else {
+                Span::styled("  ", Style::default().fg(MUTED))
+            };
+
+            let prefix_width = tree_guide.chars().count() + 2;
+            let max_name = name_col_width.saturating_sub(prefix_width).max(8);
+            let display_name = truncate_str(&row.entry.name, max_name);
+
+            let name_style = if row.entry.is_dir {
+                if row.is_expanded {
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                }
             } else {
                 Style::default().fg(Color::Gray)
             };
+
+            let size_style = if row.depth == 0 {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Yellow)
+            };
+
+            let bar_color = if row.depth == 0 {
+                ACCENT
+            } else {
+                Color::Rgb(80, 170, 200)
+            };
+
+            let name_cell = Cell::from(Line::from(vec![
+                Span::styled(tree_guide, Style::default().fg(MUTED)),
+                icon_span,
+                Span::styled(display_name, name_style),
+            ]));
+
             Row::new(vec![
-                Cell::from(format!("{}{}", prefix, truncate_str(&entry.name, 34))).style(name_style),
-                Cell::from(format_bytes(entry.bytes))
-                    .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                name_cell,
+                Cell::from(format_bytes(row.entry.bytes)).style(size_style),
                 Cell::from(format!("{:>5.1}%", pct)),
-                Cell::from(format!("{}", entry.file_count)).style(Style::default().fg(MUTED)),
-                Cell::from(size_bar(ratio, 10)).style(Style::default().fg(ACCENT)),
+                Cell::from(format!("{}", row.entry.file_count)).style(Style::default().fg(MUTED)),
+                Cell::from(size_bar(ratio, 10)).style(Style::default().fg(bar_color)),
             ])
         })
         .collect();
 
-    let breadcrumb = shorten_home(&frame.path);
-    let title = if app.folder_loading {
-        format!(" {} {} Loading... ", breadcrumb, app.spinner_char())
+    let breadcrumb = shorten_home(&root_path);
+    let title = if !app.folder_loading.is_empty() {
+        format!(
+            " {} ({}) · {} Loading... ",
+            breadcrumb,
+            format_bytes(root_total),
+            spinner
+        )
     } else {
         format!(
-            " {} ({} · Enter: open · Backspace: up) ",
+            " {} ({} · Enter: expand/collapse · Backspace: collapse/up) ",
             breadcrumb,
-            format_bytes(parent_total)
+            format_bytes(root_total)
         )
     };
+
+    if !tree_rows.is_empty() {
+        let idx = app.folder_selected.min(tree_rows.len() - 1);
+        app.folder_selected = idx;
+        app.folder_table_state.select(Some(idx));
+    } else {
+        app.folder_selected = 0;
+        app.folder_table_state.select(None);
+    }
+
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .border_style(Style::default().fg(border_color));
+
+    if let Some(sel) = tree_rows.get(app.folder_selected) {
+        let path_label = truncate_str(&shorten_home(&sel.entry.path), area.width.saturating_sub(6) as usize);
+        block = block.title_bottom(Line::from(Span::styled(
+            format!(" {} ", path_label),
+            Style::default().fg(MUTED),
+        )));
+    }
 
     let table = Table::new(
         rows,
@@ -526,12 +602,7 @@ fn render_folders_tab(f: &mut Frame, app: &App, area: Rect) {
         ],
     )
     .header(header)
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(title)
-            .border_style(Style::default().fg(border_color)),
-    )
+    .block(block)
     .row_highlight_style(
         Style::default()
             .bg(HIGHLIGHT_BG)
@@ -539,11 +610,16 @@ fn render_folders_tab(f: &mut Frame, app: &App, area: Rect) {
     )
     .highlight_symbol("▸ ");
 
-    let mut state = TableState::default();
-    if !frame.entries.is_empty() {
-        state.select(Some(frame.selected.min(frame.entries.len() - 1)));
+    if area.height > 4 && area.width > 2 {
+        app.hitboxes.folder_rows_area = Rect::new(
+            area.x + 1,
+            area.y + 3,
+            area.width.saturating_sub(2),
+            area.height.saturating_sub(4),
+        );
     }
-    f.render_stateful_widget(table, area, &mut state);
+
+    f.render_stateful_widget(table, area, &mut app.folder_table_state);
 }
 
 fn render_caches_tab(f: &mut Frame, app: &mut App, area: Rect) {
@@ -722,26 +798,30 @@ fn render_ai_chat_panel(f: &mut Frame, app: &mut App, area: Rect) {
         .map(|h| h.kind.short_name())
         .unwrap_or("no harness");
 
+    let chat_disabled = app.ai_chat_disabled();
     let audit_btn = " [a] Quick Audit ";
+    let audit_btn_style = if chat_disabled {
+        Style::default()
+            .fg(Color::DarkGray)
+            .bg(Color::Rgb(35, 35, 40))
+    } else {
+        Style::default()
+            .fg(Color::Black)
+            .bg(ACCENT)
+            .add_modifier(Modifier::BOLD)
+    };
     let title_left = format!(" AI Chat ({}) ", harness_tag);
     let chat_block = Block::default()
         .borders(Borders::ALL)
         .title(title_left)
         .title_top(
-            Line::from(Span::styled(
-                audit_btn,
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(ACCENT)
-                    .add_modifier(Modifier::BOLD),
-            ))
-            .right_aligned(),
+            Line::from(Span::styled(audit_btn, audit_btn_style)).right_aligned(),
         )
         .border_style(Style::default().fg(panel_border));
 
     // Record hitbox for [a] Quick Audit button on top-right of AI panel border
     let audit_w = audit_btn.len() as u16;
-    if chunks[0].width > audit_w + 2 {
+    if !chat_disabled && chunks[0].width > audit_w + 2 {
         app.hitboxes.quick_audit_btn = Some(Rect::new(
             chunks[0].x + chunks[0].width.saturating_sub(audit_w + 1),
             chunks[0].y,
@@ -790,13 +870,17 @@ fn render_ai_chat_panel(f: &mut Frame, app: &mut App, area: Rect) {
     }
 
     if app.ai_loading {
+        let label = app
+            .ai_loading_label
+            .as_deref()
+            .unwrap_or("is thinking...");
         lines.push(Line::from(vec![
             Span::styled(
                 format!(" {} ", app.spinner_char()),
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("{} is thinking...", harness_tag),
+                format!("{} {}", harness_tag, label),
                 Style::default().fg(Color::Cyan),
             ),
         ]));
@@ -940,14 +1024,24 @@ fn render_ai_chat_panel(f: &mut Frame, app: &mut App, area: Rect) {
 
     // 3. Chat Input Box
     app.hitboxes.ai_input_area = chunks[2];
-    let input_focused = app.focus == FocusPane::AiInput;
+    let input_focused = !chat_disabled && app.focus == FocusPane::AiInput;
     let input_border = if input_focused {
         Color::Green
     } else {
         MUTED
     };
 
-    let input_line = if input_focused {
+    let input_line = if chat_disabled {
+        let status_text = if app.scanning {
+            "Scanning storage — chat disabled until analysis completes..."
+        } else {
+            "Analyzing storage — chat disabled until done..."
+        };
+        Line::from(Span::styled(
+            format!(" {} {}", app.spinner_char(), status_text),
+            Style::default().fg(MUTED),
+        ))
+    } else if input_focused {
         Line::from(vec![
             Span::styled("> ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
             Span::raw(&app.chat_input),
@@ -965,7 +1059,13 @@ fn render_ai_chat_panel(f: &mut Frame, app: &mut App, area: Rect) {
         ])
     };
 
-    let input_title = if input_focused {
+    let input_title = if chat_disabled {
+        if app.scanning {
+            " Ask AI (disabled while scanning) "
+        } else {
+            " Ask AI (disabled while analyzing) "
+        }
+    } else if input_focused {
         " Message AI (Enter: send · Ctrl+X: run · Esc: tabs) "
     } else {
         " Ask AI (i to type · Tab to switch panel) "
@@ -995,7 +1095,7 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
                 "←/→ tabs · ↑/↓ move · d Delete App · s sort · / filter · o Finder · i AI Chat · a Audit · r rescan · q quit"
             }
             ActiveTab::Folders => {
-                "←/→ tabs · ↑/↓ move · Enter open · Backspace up · o Finder · i AI Chat · a Audit · r rescan · q quit"
+                "←/→ tabs · ↑/↓ move · Enter/Space expand/collapse · Backspace collapse/up · o Finder · i AI Chat · a Audit · r rescan · q quit"
             }
             ActiveTab::Caches => {
                 "←/→ tabs · ↑/↓ move · d Clear Cache · o Finder · i AI Chat · a Audit · r rescan · q quit"
@@ -1280,7 +1380,7 @@ fn render_help_modal(f: &mut Frame) {
         Line::from("Explorer Actions:"),
         Line::from("  d                Delete selected App (Apps) or Clear selected Cache (Caches)"),
         Line::from("  s / /            Sort or filter apps (Apps tab)"),
-        Line::from("  Enter / Backspace  Drill into / go up folder (Big Folders tab)"),
+        Line::from("  Enter / Backspace  Expand/collapse nested folder tree (Big Folders tab)"),
         Line::from("  o                Reveal selected item in macOS Finder"),
         Line::from("  r                Re-scan disk usage"),
         Line::from(""),

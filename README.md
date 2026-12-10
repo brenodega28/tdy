@@ -9,7 +9,7 @@
 - **True app footprints.** Scans `/Applications` and `~/Applications`, reads each bundle's `Info.plist`, and attributes its data across `~/Library/Application Support`, `Caches`, `Containers`, `Group Containers`, `Logs`, `WebKit`, `HTTPStorages`, and `Saved Application State`.
 - **Delete apps cleanly.** Remove any app and its matched `~/Library` files straight from the Apps tab — either safely to macOS Trash via Finder or permanently, with a confirmation listing every path first.
 - **APFS-accurate accounting.** Measures physical allocated blocks (`st_blocks * 512`) and deduplicates hardlinks by inode, so sparse images and iCloud Drive cloud-only files aren't miscounted as local SSD usage.
-- **Big folders, drillable.** Scans folders in parallel with `rayon`, sorts by size, lets you step down into subdirectories (`Enter`) and back up (`Backspace`), and reveals any item in Finder (`o`).
+- **Big folders, nested tree.** Scans folders in parallel with `rayon`, sorts by size, expands subdirectories nested inline in the same panel (`Enter` / `Space`), collapses or jumps to parent (`Backspace`), and reveals any item in Finder (`o`).
 - **Dev and macOS caches in one place.** Automatically surfaces Xcode DerivedData, Archives, CoreSimulator, Homebrew, Cargo/Rustup, npm/pnpm/Yarn/Bun, pip/uv/Poetry, Go, Gradle/Maven, CocoaPods, Docker Desktop, Ollama/HuggingFace models, Trash, and iOS Backups — with one-key clearing using the right command for each cache.
 - **AI chat beside your tabs.** Tell the AI what you want done in plain language (*"Free up 20 GB safely"*, *"Clean my npm and brew caches"*, *"What's inside this folder?"*). It sees your scan telemetry and the item you currently have selected.
 - **Suggests and runs — only on your say-so.** AI replies come back with selectable commands tagged `SAFE`, `MOD`, or `HIGH`, plus estimated space savings. Toggle the ones you want, review the confirmation modal, and watch live results and freed disk space log right back into the chat.
@@ -47,7 +47,7 @@ tdy harnesses
 ### How it works
 
 1. **Launch `tdy`.** The app reads your disk capacity and scans `/Applications`, `~/Library`, big folders under `$HOME`, and known developer caches in the background while the UI stays responsive.
-2. **Browse with `←` / `→`.** Switch across **Apps**, **Big Folders**, and **Caches & Dev**. Sort or filter apps (`s`, `/`), drill into folders (`Enter` / `Backspace`), or reveal anything in Finder (`o`).
+2. **Browse with `←` / `→`.** Switch across **Apps**, **Big Folders**, and **Caches & Dev**. Sort or filter apps (`s`, `/`), expand/collapse nested folders inline (`Enter` / `Backspace`), or reveal anything in Finder (`o`).
 3. **Clean directly when you already know what to remove.** Press `d` (or click the button) on an app to move it and its `~/Library` data to Trash, or on a cache to run its cleanup command.
 4. **Chat with AI on the right.** Press `i` (or click the chat box) and ask what's safe to delete, or press `a` for a quick storage audit.
 5. **Pick the commands you trust.** AI-suggested commands appear below the chat with risk badges and exact `zsh` previews. Toggle items with `Space`, select all safe actions with `S`, and press `x` / `Ctrl+X` to review the confirmation modal.
@@ -76,7 +76,7 @@ tdy harnesses                      # List detected AI harnesses
 | `↑` / `↓` or `j` / `k` | Navigate lists or commands (scroll wheel works on either pane) |
 | `d` (or click button) | Delete selected app (Apps) or Clear selected cache (Caches) |
 | `s` / `/` | Cycle sort column or filter apps (Apps tab) |
-| `Enter` / `Backspace` (or `l` / `h`) | Drill into or go up a folder (Big Folders tab) |
+| `Enter` / `Space` / `Backspace` (or `l` / `h`) | Expand/collapse nested folders or jump to parent (Big Folders tab) |
 | `o` | Reveal selected item in macOS Finder |
 | `a` (or click `[a] Quick Audit`) | Ask AI for an automatic storage audit and cleanup plan |
 | `Space` / `S` / `c` | Toggle command / Select all `SAFE` / Clear selection |
