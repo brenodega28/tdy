@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 pub use apps::AppEntry;
+use disk::SubtreeCache;
 pub use disk::{
     DiskOverview, LargeFile, PermissionStatus, effective_home_dir, get_disk_overview,
     list_apfs_local_snapshots, probe_permissions,
@@ -111,10 +112,11 @@ where
     };
 
     on_stage(ScanStage::Folders);
+    let subtree_cache = SubtreeCache::new(scan_root, folders::notable_extra_roots(scan_root));
     let (folders, sample_denied) = if cancel.load(Ordering::Relaxed) {
         (Vec::new(), Vec::new())
     } else {
-        folders::scan_folder_children_with_denied(scan_root, cancel)
+        folders::scan_folder_children_with_denied(scan_root, cancel, Some(&subtree_cache))
     };
 
     permissions.total_denied_paths = folders.iter().map(|f| f.denied_count).sum();
@@ -125,7 +127,7 @@ where
     if scan_root == Path::new("/") && !cancel.load(Ordering::Relaxed) {
         let users_dir = PathBuf::from("/Users");
         if users_dir.is_dir() {
-            let users_children = folders::scan_folder_children(&users_dir, cancel);
+            let users_children = folders::scan_folder_children_cached(&users_dir, cancel, &subtree_cache);
             if !users_children.is_empty() {
                 preloaded_folders.insert(users_dir, users_children);
             }
@@ -143,14 +145,14 @@ where
     let caches = if cancel.load(Ordering::Relaxed) {
         Vec::new()
     } else {
-        folders::scan_known_caches(cancel)
+        folders::scan_known_caches(cancel, &subtree_cache)
     };
 
     on_stage(ScanStage::Subfolders);
     let notable_subfolders = if cancel.load(Ordering::Relaxed) {
         Vec::new()
     } else {
-        folders::scan_notable_subfolders(scan_root, &folders, cancel)
+        folders::scan_notable_subfolders(scan_root, &folders, cancel, &subtree_cache)
     };
 
     on_stage(ScanStage::Done);

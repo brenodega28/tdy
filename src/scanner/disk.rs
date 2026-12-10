@@ -1,11 +1,13 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiskOverview {
@@ -200,7 +202,52 @@ pub fn path_disk_usage(path: &Path, cancel: &AtomicBool) -> (u64, u64) {
 /// Compute allocated physical disk usage (`st_blocks * 512`), file count, and permission-denied
 /// counts while deduplicating hardlinks via `(st_dev, st_ino)` and skipping duplicate APFS mounts.
 pub fn path_disk_usage_detailed(path: &Path, cancel: &AtomicBool) -> UsageStats {
-    bulk::path_disk_usage_bulk(path, cancel)
+    bulk::path_disk_usage_bulk(path, cancel, None)
+}
+
+pub struct SubtreeCache {
+    scan_root: PathBuf,
+    expanded: HashSet<PathBuf>,
+    measured: Mutex<HashMap<PathBuf, UsageStats>>,
+}
+
+impl SubtreeCache {
+    pub fn new(scan_root: &Path, expanded: impl IntoIterator<Item = PathBuf>) -> Self {
+        Self {
+            scan_root: scan_root.to_path_buf(),
+            expanded: expanded.into_iter().collect(),
+            measured: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn records_children_of(&self, dir: &Path) -> bool {
+        dir.parent() == Some(self.scan_root.as_path()) || self.expanded.contains(dir)
+    }
+
+    fn get(&self, path: &Path) -> Option<UsageStats> {
+        self.measured.lock().ok()?.get(path).cloned()
+    }
+
+    fn insert(&self, path: PathBuf, stats: UsageStats) {
+        if let Ok(mut measured) = self.measured.lock() {
+            measured.entry(path).or_insert(stats);
+        }
+    }
+}
+
+pub fn path_disk_usage_cached(
+    path: &Path,
+    cancel: &AtomicBool,
+    cache: &SubtreeCache,
+) -> UsageStats {
+    if let Some(stats) = cache.get(path) {
+        return stats;
+    }
+    let stats = bulk::path_disk_usage_bulk(path, cancel, Some(cache));
+    if !cancel.load(Ordering::Relaxed) {
+        cache.insert(path.to_path_buf(), stats.clone());
+    }
+    stats
 }
 
 /// Return whole days elapsed since `path` was last modified, if readable.
@@ -211,13 +258,14 @@ pub fn days_since_modified(path: &Path) -> Option<u64> {
 }
 
 mod bulk {
-    use super::{LargeFile, UsageStats, push_large_file, should_skip_system_mount};
+    use super::{LargeFile, SubtreeCache, UsageStats, push_large_file, should_skip_system_mount};
     use std::collections::HashSet;
     use std::ffi::CString;
     use std::io::ErrorKind;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const ATTR_CMN_ERROR: libc::attrgroup_t = 0x2000_0000;
@@ -364,7 +412,35 @@ mod bulk {
         (unsafe { libc::fstat(fd, &mut stat) } == 0).then_some(stat.st_dev as u64)
     }
 
-    pub fn path_disk_usage_bulk(root: &Path, cancel: &AtomicBool) -> UsageStats {
+    struct Subtree {
+        path: PathBuf,
+        stats: UsageStats,
+        complete: bool,
+    }
+
+    struct PendingDir {
+        path: PathBuf,
+        subtrees: Rc<Vec<usize>>,
+        own_subtree: Option<usize>,
+    }
+
+    fn for_each_target(
+        stats: &mut UsageStats,
+        subtrees: &mut [Subtree],
+        targets: &[usize],
+        mut apply: impl FnMut(&mut UsageStats),
+    ) {
+        apply(stats);
+        for &index in targets {
+            apply(&mut subtrees[index].stats);
+        }
+    }
+
+    pub fn path_disk_usage_bulk(
+        root: &Path,
+        cancel: &AtomicBool,
+        cache: Option<&SubtreeCache>,
+    ) -> UsageStats {
         let mut stats = UsageStats::default();
         let root_meta = match std::fs::symlink_metadata(root) {
             Ok(m) => m,
@@ -388,25 +464,36 @@ mod bulk {
         let attributes = requested_attributes();
         let mut buffer = vec![0u8; BUFFER_BYTES];
         let mut seen_inodes: HashSet<u64> = HashSet::new();
-        let mut pending = vec![root.to_path_buf()];
+        let mut subtrees: Vec<Subtree> = Vec::new();
+        let mut pending = vec![PendingDir {
+            path: root.to_path_buf(),
+            subtrees: Rc::new(Vec::new()),
+            own_subtree: None,
+        }];
 
         while let Some(dir) = pending.pop() {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let fd = match open_directory(&dir) {
+            let fd = match open_directory(&dir.path) {
                 Ok(fd) => fd,
                 Err(e) => {
                     if e.kind() == ErrorKind::PermissionDenied {
-                        record_denied(&mut stats, dir);
+                        for_each_target(&mut stats, &mut subtrees, &dir.subtrees, |s| {
+                            record_denied(s, dir.path.clone())
+                        });
                     }
                     continue;
                 }
             };
             if device_of(fd) != Some(root_device) {
+                if let Some(index) = dir.own_subtree {
+                    subtrees[index].complete = false;
+                }
                 unsafe { libc::close(fd) };
                 continue;
             }
+            let records_children = cache.is_some_and(|c| c.records_children_of(&dir.path));
 
             loop {
                 let count = unsafe {
@@ -422,7 +509,9 @@ mod bulk {
                     if count < 0
                         && std::io::Error::last_os_error().kind() == ErrorKind::PermissionDenied
                     {
-                        record_denied(&mut stats, dir.clone());
+                        for_each_target(&mut stats, &mut subtrees, &dir.subtrees, |s| {
+                            record_denied(s, dir.path.clone())
+                        });
                     }
                     break;
                 }
@@ -434,10 +523,13 @@ mod bulk {
                     let entry = parse_entry(&buffer[offset..offset + length]);
                     offset += length;
 
-                    let child = || dir.join(std::ffi::OsStr::from_bytes(entry.name));
+                    let child = || dir.path.join(std::ffi::OsStr::from_bytes(entry.name));
                     if entry.error != 0 {
                         if entry.error as i32 == libc::EACCES || entry.error as i32 == libc::EPERM {
-                            record_denied(&mut stats, child());
+                            let path = child();
+                            for_each_target(&mut stats, &mut subtrees, &dir.subtrees, |s| {
+                                record_denied(s, path.clone())
+                            });
                         }
                         continue;
                     }
@@ -445,30 +537,58 @@ mod bulk {
                         VLNK => {}
                         VDIR => {
                             let path = child();
-                            if !should_skip_system_mount(&path, root) {
-                                pending.push(path);
+                            if should_skip_system_mount(&path, root) {
+                                continue;
                             }
+                            let (child_subtrees, own_subtree) = if records_children {
+                                subtrees.push(Subtree {
+                                    path: path.clone(),
+                                    stats: UsageStats::default(),
+                                    complete: true,
+                                });
+                                let index = subtrees.len() - 1;
+                                let mut targets = dir.subtrees.as_ref().clone();
+                                targets.push(index);
+                                (Rc::new(targets), Some(index))
+                            } else {
+                                (Rc::clone(&dir.subtrees), None)
+                            };
+                            pending.push(PendingDir {
+                                path,
+                                subtrees: child_subtrees,
+                                own_subtree,
+                            });
                         }
                         _ => {
                             if entry.link_count > 1 && !seen_inodes.insert(entry.file_id) {
                                 continue;
                             }
-                            stats.bytes = stats.bytes.saturating_add(entry.alloc_bytes);
-                            stats.file_count += 1;
-                            if entry.alloc_bytes >= super::LARGE_FILE_MIN_BYTES {
-                                push_large_file(
-                                    &mut stats.large_files,
-                                    LargeFile {
-                                        path: child(),
-                                        bytes: entry.alloc_bytes,
-                                    },
-                                );
-                            }
+                            let bytes = entry.alloc_bytes;
+                            let large_file =
+                                (bytes >= super::LARGE_FILE_MIN_BYTES).then(|| LargeFile {
+                                    path: child(),
+                                    bytes,
+                                });
+                            for_each_target(&mut stats, &mut subtrees, &dir.subtrees, |s| {
+                                s.bytes = s.bytes.saturating_add(bytes);
+                                s.file_count += 1;
+                                if let Some(file) = &large_file {
+                                    push_large_file(&mut s.large_files, file.clone());
+                                }
+                            });
                         }
                     }
                 }
             }
             unsafe { libc::close(fd) };
+        }
+
+        if let Some(cache) = cache
+            && !cancel.load(Ordering::Relaxed)
+        {
+            for subtree in subtrees.into_iter().filter(|s| s.complete) {
+                cache.insert(subtree.path, subtree.stats);
+            }
         }
 
         stats

@@ -1,6 +1,6 @@
 use crate::scanner::disk::{
-    LargeFile, days_since_modified, effective_home_dir, path_disk_usage,
-    path_disk_usage_detailed, push_large_file,
+    LargeFile, SubtreeCache, UsageStats, days_since_modified, effective_home_dir,
+    path_disk_usage_cached, path_disk_usage_detailed, push_large_file,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -308,13 +308,29 @@ const KNOWN_SYSTEM_CACHES: &[KnownCacheSpec] = &[
 
 /// Scan immediate children (directories & files) of `root` in parallel and sort by size descending.
 pub fn scan_folder_children(root: &Path, cancel: &AtomicBool) -> Vec<FolderEntry> {
-    scan_folder_children_with_denied(root, cancel).0
+    scan_folder_children_with_denied(root, cancel, None).0
+}
+
+pub fn scan_folder_children_cached(
+    root: &Path,
+    cancel: &AtomicBool,
+    cache: &SubtreeCache,
+) -> Vec<FolderEntry> {
+    scan_folder_children_with_denied(root, cancel, Some(cache)).0
+}
+
+fn measure(path: &Path, cancel: &AtomicBool, cache: Option<&SubtreeCache>) -> UsageStats {
+    match cache {
+        Some(cache) => path_disk_usage_cached(path, cancel, cache),
+        None => path_disk_usage_detailed(path, cancel),
+    }
 }
 
 /// Scan immediate children of `root` and also return sample paths that failed with PermissionDenied.
 pub fn scan_folder_children_with_denied(
     root: &Path,
     cancel: &AtomicBool,
+    cache: Option<&SubtreeCache>,
 ) -> (Vec<FolderEntry>, Vec<PathBuf>) {
     let rd = match std::fs::read_dir(root) {
         Ok(rd) => rd,
@@ -358,7 +374,7 @@ pub fn scan_folder_children_with_denied(
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            let stats = path_disk_usage_detailed(&path, cancel);
+            let stats = measure(&path, cancel, cache);
             if stats.bytes == 0 && stats.denied_count == 0 {
                 return None;
             }
@@ -396,18 +412,7 @@ pub fn scan_folder_children_with_denied(
 
 /// Scan notable high-impact subdirectories inside system folders, `~/Library`, and top large folders
 /// so the AI has concrete leaf-level visibility for recommendations.
-pub fn scan_notable_subfolders(
-    root: &Path,
-    top_folders: &[FolderEntry],
-    cancel: &AtomicBool,
-) -> Vec<FolderEntry> {
-    let mut sub_roots: Vec<PathBuf> = top_folders
-        .iter()
-        .filter(|f| f.is_dir && f.bytes >= 500_000_000) // >= 500 MB
-        .take(6)
-        .map(|f| f.path.clone())
-        .collect();
-
+pub fn notable_extra_roots(root: &Path) -> Vec<PathBuf> {
     let mut extras = Vec::new();
     if root == Path::new("/") {
         extras.extend([
@@ -428,8 +433,23 @@ pub fn scan_notable_subfolders(
             ]);
         }
     }
+    extras
+}
 
-    for extra in extras {
+pub fn scan_notable_subfolders(
+    root: &Path,
+    top_folders: &[FolderEntry],
+    cancel: &AtomicBool,
+    cache: &SubtreeCache,
+) -> Vec<FolderEntry> {
+    let mut sub_roots: Vec<PathBuf> = top_folders
+        .iter()
+        .filter(|f| f.is_dir && f.bytes >= 500_000_000) // >= 500 MB
+        .take(6)
+        .map(|f| f.path.clone())
+        .collect();
+
+    for extra in notable_extra_roots(root) {
         if extra.exists() && !sub_roots.contains(&extra) {
             sub_roots.push(extra);
         }
@@ -440,7 +460,7 @@ pub fn scan_notable_subfolders(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let children = scan_folder_children(&sr, cancel);
+        let children = scan_folder_children_cached(&sr, cancel, cache);
         for child in children.into_iter().take(10) {
             if child.bytes >= 100_000_000 {
                 // >= 100 MB
@@ -456,7 +476,7 @@ pub fn scan_notable_subfolders(
 }
 
 /// Scan known macOS & developer cache locations (both user and system) in parallel.
-pub fn scan_known_caches(cancel: &AtomicBool) -> Vec<CacheEntry> {
+pub fn scan_known_caches(cancel: &AtomicBool, cache: &SubtreeCache) -> Vec<CacheEntry> {
     let mut existing: Vec<(&KnownCacheSpec, PathBuf)> = Vec::new();
 
     if let Some(home) = effective_home_dir() {
@@ -481,7 +501,9 @@ pub fn scan_known_caches(cancel: &AtomicBool) -> Vec<CacheEntry> {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            let (bytes, file_count) = path_disk_usage(&path, cancel);
+            let UsageStats {
+                bytes, file_count, ..
+            } = path_disk_usage_cached(&path, cancel, cache);
             if bytes < 1_000_000 {
                 // Ignore < 1 MB
                 return None;
