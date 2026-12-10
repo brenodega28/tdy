@@ -1,6 +1,6 @@
 use crate::executor::{
     ActionExecutionResult, DeleteAppResult, cache_clear_action, delete_app_paths, execute_action,
-    reveal_in_finder,
+    open_full_disk_access_settings, reveal_in_finder,
 };
 use crate::format::{format_bytes, shorten_home};
 use crate::harness::{
@@ -8,8 +8,8 @@ use crate::harness::{
     HarnessPreference, INITIAL_SUGGESTIONS_PROMPT, RiskLevel, detect_harnesses, resolve_harness,
 };
 use crate::scanner::{
-    AppEntry, CacheEntry, DiskOverview, FolderEntry, ScanReport, ScanStage, get_disk_overview,
-    run_full_scan, scan_folder_children,
+    AppEntry, CacheEntry, DiskOverview, FolderEntry, LargeFile, ScanReport, ScanStage,
+    get_disk_overview, largest_files_within, run_full_scan, scan_folder_children,
 };
 use ratatui::layout::Rect;
 use ratatui::widgets::TableState;
@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -125,6 +126,7 @@ pub enum ModalState {
         cache: CacheEntry,
         action: CleanupAction,
     },
+    Permissions,
     Help,
 }
 
@@ -180,6 +182,7 @@ pub struct FolderTreeRow {
     pub depth: usize,
     pub is_expanded: bool,
     pub is_loading: bool,
+    pub is_nested_file: bool,
     pub is_last_sibling: bool,
     pub ancestor_has_next: Vec<bool>,
     pub parent_total_bytes: u64,
@@ -200,7 +203,11 @@ pub struct App {
 
     // Scan state
     pub scanning: bool,
+    pub is_root: bool,
     pub scan_stage: String,
+    pub scan_stage_enum: ScanStage,
+    pub stage_started_at: Instant,
+    pub scan_progress_floor: f64,
     pub scan_error: Option<String>,
     pub scan_generation: u64,
     pub cancel_flag: Arc<AtomicBool>,
@@ -244,6 +251,7 @@ pub struct App {
     pub modal: ModalState,
     pub toast: Option<String>,
     pub hitboxes: UiHitboxes,
+    pub started_at: Instant,
     pub tick: usize,
     pub should_quit: bool,
 
@@ -275,6 +283,9 @@ impl App {
             None => "No AI harness (`agy` or `claude`) detected in PATH. Install Antigravity CLI or Claude Code to chat with AI here.".to_string(),
         };
 
+        let now = Instant::now();
+        let is_root = unsafe { libc::geteuid() == 0 };
+
         let mut app = Self {
             scan_root,
             model,
@@ -285,7 +296,11 @@ impl App {
             report: None,
             disk_override: None,
             scanning: false,
+            is_root,
             scan_stage: "Starting scan...".to_string(),
+            scan_stage_enum: ScanStage::DiskOverview,
+            stage_started_at: now,
+            scan_progress_floor: 0.0,
             scan_error: None,
             scan_generation: 0,
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -320,6 +335,7 @@ impl App {
             modal: ModalState::None,
             toast: None,
             hitboxes: UiHitboxes::default(),
+            started_at: now,
             tick: 0,
             should_quit: false,
             tx,
@@ -407,6 +423,26 @@ impl App {
         FRAMES[self.tick % FRAMES.len()]
     }
 
+    /// Estimate smooth monotonic scan progress in `[0.0, 1.0]` using current stage + elapsed easing.
+    pub fn estimated_scan_progress(&self) -> f64 {
+        if !self.scanning {
+            return 1.0;
+        }
+        let (start, end) = self.scan_stage_enum.progress_range();
+        let tau = match self.scan_stage_enum {
+            ScanStage::DiskOverview => 1.5,
+            ScanStage::Apps => if self.is_root { 6.0 } else { 4.0 },
+            ScanStage::Folders => if self.is_root { 20.0 } else { 10.0 },
+            ScanStage::Caches => if self.is_root { 6.0 } else { 4.0 },
+            ScanStage::Subfolders => if self.is_root { 7.0 } else { 4.0 },
+            ScanStage::Done => 1.0,
+        };
+        let elapsed = self.stage_started_at.elapsed().as_secs_f64();
+        let ceiling = (end - 0.01).max(start);
+        let eased = start + (ceiling - start) * (1.0 - (-elapsed / tau).exp());
+        eased.max(self.scan_progress_floor).clamp(0.0, 0.99)
+    }
+
     pub fn start_scan(&mut self) {
         if self.scanning {
             return;
@@ -419,6 +455,9 @@ impl App {
         self.scan_error = None;
         self.scan_generation = self.scan_generation.wrapping_add(1);
         self.scan_stage = "Starting macOS storage scan...".to_string();
+        self.scan_stage_enum = ScanStage::DiskOverview;
+        self.stage_started_at = Instant::now();
+        self.scan_progress_floor = 0.02;
         self.disk_override = None;
 
         let root = self.scan_root.clone();
@@ -520,6 +559,7 @@ impl App {
             self.chat_messages.clear();
             self.ai_actions.clear();
             self.checked_actions.clear();
+            self.exec_results.clear();
             self.toast = Some("Cleared AI chat history.".to_string());
             return;
         }
@@ -736,16 +776,27 @@ impl App {
         });
     }
 
-    pub fn poll_events(&mut self) {
-        self.tick = self.tick.wrapping_add(1);
+    pub fn poll_events(&mut self) -> bool {
+        // Drive animation tick from wall-clock time so mouse motion never speeds up animations.
+        self.tick = (self.started_at.elapsed().as_millis() / 80) as usize;
+        let mut received_any = false;
 
         while let Ok(ev) = self.rx.try_recv() {
+            received_any = true;
             match ev {
                 BgEvent::ScanStage(stage) => {
+                    let cur = self.estimated_scan_progress();
+                    let (start, _) = stage.progress_range();
+                    self.scan_progress_floor = cur.max(start);
                     self.scan_stage = stage.label().to_string();
+                    self.scan_stage_enum = stage;
+                    self.stage_started_at = Instant::now();
                 }
                 BgEvent::ScanFinished(Ok(report)) => {
                     self.scanning = false;
+                    self.is_root = report.permissions.is_root;
+                    self.scan_stage_enum = ScanStage::Done;
+                    self.scan_progress_floor = 1.0;
                     self.scan_stage = format!(
                         "{} apps · {} caches · {:.1}s",
                         report.apps.len(),
@@ -758,12 +809,36 @@ impl App {
                     self.expanded_folders.clear();
                     self.folder_loading.clear();
                     self.folder_cache.insert(root_path.clone(), root_entries);
+                    for (pre_path, pre_entries) in &report.preloaded_folders {
+                        self.folder_cache
+                            .insert(pre_path.clone(), pre_entries.clone());
+                    }
+                    if root_path == Path::new("/") {
+                        let users_path = PathBuf::from("/Users");
+                        if self
+                            .folder_cache
+                            .get(&users_path)
+                            .is_some_and(|e| !e.is_empty())
+                        {
+                            self.expanded_folders.insert(users_path);
+                        }
+                    }
                     self.folder_root = Some(root_path);
                     self.folder_selected = 0;
                     self.folder_table_state = TableState::default();
                     self.app_selected = 0;
                     self.cache_selected = 0;
+                    let missing_perms = !report.permissions.has_full_disk_access
+                        && report.permissions.total_denied_paths > 0;
+                    let denied_count = report.permissions.total_denied_paths;
                     self.report = Some(report);
+
+                    if missing_perms {
+                        self.toast = Some(format!(
+                            "{} path(s) blocked by macOS permissions. Press p to grant Full Disk Access.",
+                            denied_count
+                        ));
+                    }
 
                     if !self.initial_audit_triggered {
                         self.initial_audit_triggered = true;
@@ -793,6 +868,7 @@ impl App {
                         self.toast = Some(format!("{} is empty or inaccessible", name));
                     } else {
                         self.folder_cache.insert(path.clone(), entries);
+                        refresh_ancestor_sizes(&mut self.folder_cache, &path);
                         self.expanded_folders.insert(path);
                         if let Some(sel_path) = selected_path {
                             let rows = self.visible_folder_rows();
@@ -816,6 +892,7 @@ impl App {
                         self.ai_actions = turn.actions;
                         self.ai_action_selected = 0;
                         self.checked_actions.clear();
+                        self.exec_results.clear();
                         for act in &self.ai_actions {
                             if act.risk == RiskLevel::Safe {
                                 self.checked_actions.insert(act.id.clone());
@@ -887,6 +964,7 @@ impl App {
                         };
                         log.push_str(&format!("\n  {} {}{}", mark, title, d));
                     }
+                    self.prune_completed_ai_actions();
                     self.chat_messages.push(ChatMessage {
                         role: ChatRole::System,
                         text: log,
@@ -1016,6 +1094,7 @@ impl App {
                 }
             }
         }
+        received_any
     }
 
     /// Return filtered and sorted apps for the Apps tab.
@@ -1188,6 +1267,35 @@ impl App {
         }
     }
 
+    /// Remove all suggested commands that completed successfully, keeping failed (and un-run) ones.
+    pub fn prune_completed_ai_actions(&mut self) {
+        let completed_ids: HashSet<String> = self
+            .exec_results
+            .iter()
+            .filter(|(_, res)| res.success)
+            .map(|(id, _)| id.clone())
+            .collect();
+
+        if completed_ids.is_empty() {
+            return;
+        }
+
+        self.ai_actions.retain(|a| !completed_ids.contains(&a.id));
+        for id in &completed_ids {
+            self.checked_actions.remove(id);
+            self.exec_results.remove(id);
+        }
+
+        if self.ai_actions.is_empty() {
+            self.ai_action_selected = 0;
+            if self.focus == FocusPane::AiActions {
+                self.focus = FocusPane::Explorer;
+            }
+        } else {
+            self.ai_action_selected = self.ai_action_selected.min(self.ai_actions.len() - 1);
+        }
+    }
+
     pub fn move_ai_action_selection(&mut self, delta: isize) {
         let len = self.ai_actions.len();
         self.ai_action_selected = clamp_move(self.ai_action_selected, len, delta);
@@ -1227,6 +1335,20 @@ impl App {
         self.toast = Some("Cleared action selection.".to_string());
     }
 
+    pub fn open_permissions_settings(&mut self) {
+        match open_full_disk_access_settings() {
+            Ok(()) => {
+                self.toast = Some(
+                    "Opened System Settings → Full Disk Access. Enable your terminal & restart tdy."
+                        .to_string(),
+                );
+            }
+            Err(e) => {
+                self.toast = Some(format!("Could not open System Settings: {}", e));
+            }
+        }
+    }
+
     pub fn reveal_selected_in_finder(&mut self) {
         let target: Option<PathBuf> = match self.active_tab {
             ActiveTab::Apps => self
@@ -1254,6 +1376,66 @@ impl App {
     }
 }
 
+/// Re-derive each cached ancestor's size from its freshly scanned children so parents never
+/// show stale totals that their listed contents can't add up to.
+fn refresh_ancestor_sizes(cache: &mut HashMap<PathBuf, Vec<FolderEntry>>, path: &Path) {
+    let mut current = path.to_path_buf();
+    while let Some(parent) = current.parent().map(Path::to_path_buf) {
+        let Some(children) = cache.get(&current) else {
+            return;
+        };
+        let bytes = children.iter().map(|e| e.bytes).sum();
+        let file_count = children.iter().map(|e| e.file_count).sum();
+        let large_files = largest_files_within(children);
+        let Some(siblings) = cache.get_mut(&parent) else {
+            return;
+        };
+        let Some(entry) = siblings.iter_mut().find(|e| e.path == current) else {
+            return;
+        };
+        entry.bytes = bytes;
+        entry.file_count = file_count;
+        entry.large_files = large_files;
+        siblings.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+        current = parent;
+    }
+}
+
+/// Large files buried inside collapsed sibling folders, surfaced at this level of the tree.
+fn nested_large_files(
+    parent_path: &Path,
+    entries: &[FolderEntry],
+    expanded: &HashSet<PathBuf>,
+) -> Vec<FolderEntry> {
+    let mut files: Vec<&LargeFile> = entries
+        .iter()
+        .filter(|e| e.is_dir && !expanded.contains(&e.path))
+        .flat_map(|e| e.large_files.iter())
+        .collect();
+    files.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    files.truncate(MAX_NESTED_FILES_PER_LEVEL);
+    files
+        .into_iter()
+        .map(|f| FolderEntry {
+            name: f
+                .path
+                .strip_prefix(parent_path)
+                .unwrap_or(&f.path)
+                .to_string_lossy()
+                .to_string(),
+            path: f.path.clone(),
+            bytes: f.bytes,
+            file_count: 1,
+            is_dir: false,
+            last_modified_days: None,
+            denied_count: 0,
+            large_files: Vec::new(),
+        })
+        .collect()
+}
+
+const MAX_NESTED_FILES_PER_LEVEL: usize = 8;
+
 #[allow(clippy::too_many_arguments)]
 fn flatten_folder_tree(
     parent_path: &Path,
@@ -1267,7 +1449,8 @@ fn flatten_folder_tree(
 ) {
     let parent_total = entries.iter().map(|e| e.bytes).sum::<u64>().max(1);
     let sibling_max = entries.iter().map(|e| e.bytes).max().unwrap_or(1).max(1);
-    let count = entries.len();
+    let nested_files = nested_large_files(parent_path, entries, expanded);
+    let count = entries.len() + nested_files.len();
 
     for (idx, entry) in entries.iter().enumerate() {
         let is_last = idx + 1 == count;
@@ -1281,6 +1464,7 @@ fn flatten_folder_tree(
             depth,
             is_expanded,
             is_loading,
+            is_nested_file: false,
             is_last_sibling: is_last,
             ancestor_has_next: ancestor_has_next.clone(),
             parent_total_bytes: parent_total,
@@ -1309,6 +1493,21 @@ fn flatten_folder_tree(
             }
         }
     }
+
+    for (idx, file) in nested_files.into_iter().enumerate() {
+        out.push(FolderTreeRow {
+            entry: file,
+            depth,
+            is_expanded: false,
+            is_loading: false,
+            is_nested_file: true,
+            is_last_sibling: entries.len() + idx + 1 == count,
+            ancestor_has_next: ancestor_has_next.clone(),
+            parent_total_bytes: parent_total,
+            sibling_max_bytes: sibling_max,
+            parent_path: parent_path.to_path_buf(),
+        });
+    }
 }
 
 fn clamp_move(cur: usize, len: usize, delta: isize) -> usize {
@@ -1336,6 +1535,8 @@ mod tests {
             file_count: 10,
             is_dir: true,
             last_modified_days: None,
+            denied_count: 0,
+            large_files: Vec::new(),
         }
     }
 
@@ -1352,6 +1553,8 @@ mod tests {
             file_count: 1,
             is_dir: false,
             last_modified_days: None,
+            denied_count: 0,
+            large_files: Vec::new(),
         }
     }
 
@@ -1424,6 +1627,98 @@ mod tests {
         );
     }
 
+    fn big_file(path: &str, bytes: u64) -> LargeFile {
+        LargeFile {
+            path: PathBuf::from(path),
+            bytes,
+        }
+    }
+
+    #[test]
+    fn surfaces_large_files_from_collapsed_folders() {
+        let root = PathBuf::from("/private");
+        let mut var = dir("/private/var", 30_000_000_000);
+        var.large_files = vec![
+            big_file("/private/var/vm/swapfile0", 2_000_000_000),
+            big_file("/private/var/vm/sleepimage", 1_000_000_000),
+        ];
+        let mut cache = HashMap::new();
+        cache.insert(root.clone(), vec![var, dir("/private/tmp", 100)]);
+
+        let mut out = Vec::new();
+        flatten_folder_tree(
+            &root,
+            &cache[&root],
+            &cache,
+            &HashSet::new(),
+            &HashSet::new(),
+            0,
+            &mut Vec::new(),
+            &mut out,
+        );
+
+        let rows: Vec<(&str, bool, bool)> = out
+            .iter()
+            .map(|r| (r.entry.name.as_str(), r.is_nested_file, r.is_last_sibling))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("var", false, false),
+                ("tmp", false, false),
+                ("var/vm/swapfile0", true, false),
+                ("var/vm/sleepimage", true, true),
+            ]
+        );
+        assert_eq!(out[2].parent_total_bytes, 30_000_000_100);
+    }
+
+    #[test]
+    fn expanded_folder_hides_its_large_files_from_parent_level() {
+        let root = PathBuf::from("/private");
+        let mut var = dir("/private/var", 3_000);
+        var.large_files = vec![big_file("/private/var/vm/swapfile0", 2_000_000_000)];
+        let mut cache = HashMap::new();
+        cache.insert(root.clone(), vec![var]);
+        cache.insert(PathBuf::from("/private/var"), vec![dir("/private/var/db", 3_000)]);
+        let mut expanded = HashSet::new();
+        expanded.insert(PathBuf::from("/private/var"));
+
+        let mut out = Vec::new();
+        flatten_folder_tree(
+            &root,
+            &cache[&root],
+            &cache,
+            &expanded,
+            &HashSet::new(),
+            0,
+            &mut Vec::new(),
+            &mut out,
+        );
+
+        let names: Vec<&str> = out.iter().map(|r| r.entry.name.as_str()).collect();
+        assert_eq!(names, vec!["var", "db"]);
+    }
+
+    #[test]
+    fn loaded_children_refresh_stale_ancestor_sizes() {
+        let mut cache = HashMap::new();
+        cache.insert(
+            PathBuf::from("/"),
+            vec![dir("/private", 38_000), dir("/Users", 20_000)],
+        );
+        cache.insert(
+            PathBuf::from("/private"),
+            vec![dir("/private/var", 6_000), file("/private/big.img", 4_000)],
+        );
+
+        refresh_ancestor_sizes(&mut cache, Path::new("/private"));
+
+        let top = &cache[Path::new("/")];
+        assert_eq!(top[0].path, PathBuf::from("/Users"));
+        assert_eq!(top[1].bytes, 10_000);
+    }
+
     #[test]
     fn collapsing_parent_hides_nested_descendants() {
         let root = PathBuf::from("/root");
@@ -1461,5 +1756,99 @@ mod tests {
 
         let names: Vec<&str> = out.iter().map(|r| r.entry.name.as_str()).collect();
         assert_eq!(names, vec!["Library", "Downloads"]);
+    }
+
+    #[test]
+    fn prunes_completed_ai_actions_and_keeps_failed_and_unrun() {
+        let (tx, rx) = mpsc::channel();
+        let make_action = |id: &str| CleanupAction {
+            id: id.to_string(),
+            title: id.to_string(),
+            category: "cache".to_string(),
+            risk: RiskLevel::Safe,
+            estimated_bytes: 100,
+            rationale: "test".to_string(),
+            command: "echo ok".to_string(),
+            requires_sudo: false,
+        };
+        let make_res = |id: &str, success: bool| ActionExecutionResult {
+            action_id: id.to_string(),
+            success,
+            exit_code: Some(if success { 0 } else { 1 }),
+            stdout: String::new(),
+            stderr: String::new(),
+            reclaimed_bytes: 0,
+            duration_ms: 1,
+        };
+
+        let mut app = App {
+            scan_root: PathBuf::from("/"),
+            model: None,
+            detected_harnesses: Vec::new(),
+            active_harness_idx: 0,
+            focus: FocusPane::AiActions,
+            active_tab: ActiveTab::Apps,
+            report: None,
+            disk_override: None,
+            scanning: false,
+            is_root: false,
+            scan_stage: String::new(),
+            scan_stage_enum: ScanStage::Done,
+            stage_started_at: Instant::now(),
+            scan_progress_floor: 1.0,
+            scan_error: None,
+            scan_generation: 0,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            app_selected: 0,
+            app_sort: AppSort::Total,
+            filter_mode: false,
+            filter_query: String::new(),
+            folder_root: None,
+            folder_cache: HashMap::new(),
+            expanded_folders: HashSet::new(),
+            folder_loading: HashSet::new(),
+            folder_selected: 0,
+            folder_table_state: TableState::default(),
+            cache_selected: 0,
+            chat_messages: Vec::new(),
+            chat_input: String::new(),
+            chat_scroll: 0,
+            chat_auto_scroll: true,
+            ai_loading: false,
+            ai_loading_label: None,
+            initial_audit_triggered: false,
+            ai_actions: vec![make_action("ok-1"), make_action("fail-1"), make_action("unrun-1")],
+            ai_action_selected: 2,
+            checked_actions: HashSet::from(["ok-1".to_string(), "fail-1".to_string()]),
+            executing: false,
+            exec_status: None,
+            exec_results: HashMap::from([
+                ("ok-1".to_string(), make_res("ok-1", true)),
+                ("fail-1".to_string(), make_res("fail-1", false)),
+            ]),
+            exec_batch_summary: Vec::new(),
+            modal: ModalState::None,
+            toast: None,
+            hitboxes: UiHitboxes::default(),
+            started_at: Instant::now(),
+            tick: 0,
+            should_quit: false,
+            tx,
+            rx,
+        };
+
+        app.prune_completed_ai_actions();
+        let remaining: Vec<&str> = app.ai_actions.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(remaining, vec!["fail-1", "unrun-1"]);
+        assert!(!app.exec_results.contains_key("ok-1"));
+        assert!(app.exec_results.contains_key("fail-1"));
+        assert_eq!(app.ai_action_selected, 1);
+
+        // If all remaining succeed, actions clear and focus returns to Explorer
+        app.exec_results.insert("fail-1".to_string(), make_res("fail-1", true));
+        app.exec_results.insert("unrun-1".to_string(), make_res("unrun-1", true));
+        app.prune_completed_ai_actions();
+        assert!(app.ai_actions.is_empty());
+        assert_eq!(app.focus, FocusPane::Explorer);
     }
 }

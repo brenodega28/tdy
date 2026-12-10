@@ -1,9 +1,9 @@
-use crate::format::{format_bytes, shorten_home, size_bar, truncate_str};
+use crate::format::{format_bytes, shorten_home, size_bar, truncate_start, truncate_str};
 use crate::harness::{CleanupAction, RiskLevel};
 use crate::scanner::{AppEntry, CacheEntry};
 use crate::tui::app::{ActiveTab, App, ChatRole, FocusPane, ModalState};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
@@ -16,12 +16,23 @@ const MUTED: Color = Color::DarkGray;
 const HIGHLIGHT_BG: Color = Color::Rgb(30, 50, 70);
 
 pub fn render(f: &mut Frame, app: &mut App) {
-    // Reset dynamic button hitboxes each frame
+    // Reset dynamic hitboxes each frame
+    app.hitboxes.explorer_area = Rect::default();
     app.hitboxes.folder_rows_area = Rect::default();
+    app.hitboxes.ai_panel_area = Rect::default();
+    app.hitboxes.ai_input_area = Rect::default();
+    app.hitboxes.ai_actions_area = Rect::default();
+    app.hitboxes.tab_rects = [Rect::default(); 3];
     app.hitboxes.delete_app_btn = None;
     app.hitboxes.clear_cache_btn = None;
     app.hitboxes.run_ai_btn = None;
     app.hitboxes.quick_audit_btn = None;
+
+    // Full-screen Saturn-inspired launch screen during the initial storage scan
+    if app.scanning && app.report.is_none() {
+        render_launch_screen(f, app);
+        return;
+    }
 
     let root = Layout::default()
         .direction(Direction::Vertical)
@@ -53,6 +64,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         ModalState::ConfirmClearCache { cache, action } => {
             render_confirm_clear_cache_modal(f, cache, action)
         }
+        ModalState::Permissions => render_permissions_modal(f, app),
         ModalState::Help => render_help_modal(f),
     }
 }
@@ -61,11 +73,23 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Length(22),
+            Constraint::Length(25),
             Constraint::Min(28),
             Constraint::Length(24),
         ])
         .split(area);
+
+    let root_badge = if app.is_root {
+        Span::styled(
+            " root ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(" user", Style::default().fg(MUTED))
+    };
 
     let title = Paragraph::new(Line::from(vec![
         Span::styled(
@@ -76,11 +100,12 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            " macOS",
+            " macOS ",
             Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
         ),
+        root_badge,
     ]))
     .block(
         Block::default()
@@ -164,9 +189,7 @@ fn render_explorer_pane(f: &mut Frame, app: &mut App, area: Rect) {
 
     render_tabs(f, app, chunks[0]);
 
-    if app.scanning && app.report.is_none() {
-        render_scanning_splash(f, app, chunks[1]);
-    } else if let Some(err) = &app.scan_error {
+    if let Some(err) = &app.scan_error {
         let p = Paragraph::new(format!(
             "Scan failed: {}\n\nPress r to retry or q to quit.",
             err
@@ -239,34 +262,267 @@ fn render_tabs(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(tabs, area);
 }
 
-fn render_scanning_splash(f: &mut Frame, app: &App, area: Rect) {
-    let text = vec![
-        Line::from(""),
-        Line::from(vec![
+const LAUNCH_BG: Color = Color::Rgb(8, 9, 12);
+
+const BROOM_FRAMES: [&[&str]; 8] = [
+    // Frame 0: far left sweep
+    &[
+        "              /           ",
+        "             /            ",
+        "            /             ",
+        "           /              ",
+        "         _===_            ",
+        "        /|||||\\           ",
+        "       /|||||||\\   ·      ",
+        "    *  '\"\"\"\"\"\"\"'  .  +    ",
+    ],
+    // Frame 1: mid-left moving right
+    &[
+        "             /            ",
+        "            /             ",
+        "           /              ",
+        "           |              ",
+        "         _===_            ",
+        "        /|||||\\           ",
+        "       /|||||||\\  · *     ",
+        "       '\"\"\"\"\"\"\"'   +  .   ",
+    ],
+    // Frame 2: center sweeping right
+    &[
+        "            |             ",
+        "            |             ",
+        "            |             ",
+        "            |             ",
+        "          _===_           ",
+        "         /|||||\\          ",
+        "        /|||||||\\   * ·   ",
+        "        '\"\"\"\"\"\"\"'    · .  ",
+    ],
+    // Frame 3: mid-right sweeping right
+    &[
+        "           \\              ",
+        "            \\             ",
+        "             \\            ",
+        "              |           ",
+        "            _===_         ",
+        "           /|||||\\   ·    ",
+        "          /|||||||\\ * +   ",
+        "          '\"\"\"\"\"\"\"'  · .  ",
+    ],
+    // Frame 4: far right peak with sparkle burst
+    &[
+        "           \\              ",
+        "            \\             ",
+        "             \\            ",
+        "              \\           ",
+        "             _===_    *   ",
+        "            /|||||\\  · +  ",
+        "           /|||||||\\  ·   ",
+        "           '\"\"\"\"\"\"\"' .    ",
+    ],
+    // Frame 5: mid-right returning left
+    &[
+        "           \\              ",
+        "            \\             ",
+        "             \\            ",
+        "              |           ",
+        "            _===_         ",
+        "           /|||||\\    ·   ",
+        "        · /|||||||\\       ",
+        "       .  '\"\"\"\"\"\"\"'       ",
+    ],
+    // Frame 6: center returning left
+    &[
+        "            |             ",
+        "            |             ",
+        "            |             ",
+        "            |             ",
+        "          _===_           ",
+        "      ·  /|||||\\          ",
+        "     *  /|||||||\\         ",
+        "    .   '\"\"\"\"\"\"\"'         ",
+    ],
+    // Frame 7: mid-left returning left
+    &[
+        "             /            ",
+        "            /             ",
+        "           /              ",
+        "           |              ",
+        "         _===_            ",
+        "     ·  /|||||\\           ",
+        "    +  /|||||||\\          ",
+        "   . * '\"\"\"\"\"\"\"'          ",
+    ],
+];
+
+fn style_broom_line(row_idx: usize, raw: &str) -> Line<'static> {
+    let spans: Vec<Span<'static>> = raw
+        .chars()
+        .map(|ch| {
+            let style = match ch {
+                ' ' => Style::default().bg(LAUNCH_BG),
+                '*' | '+' => Style::default()
+                    .fg(Color::Rgb(160, 222, 255))
+                    .bg(LAUNCH_BG)
+                    .add_modifier(Modifier::BOLD),
+                '·' | '.' => Style::default().fg(Color::Rgb(86, 128, 175)).bg(LAUNCH_BG),
+                '=' | '_' if row_idx == 4 => Style::default()
+                    .fg(Color::Rgb(135, 205, 255))
+                    .bg(LAUNCH_BG)
+                    .add_modifier(Modifier::BOLD),
+                '\'' | '"' => Style::default().fg(Color::Rgb(170, 214, 255)).bg(LAUNCH_BG),
+                '/' | '\\' | '|' if row_idx < 4 => {
+                    Style::default().fg(Color::Rgb(212, 224, 240)).bg(LAUNCH_BG)
+                }
+                _ => Style::default()
+                    .fg(Color::Rgb(236, 244, 255))
+                    .bg(LAUNCH_BG),
+            };
+            Span::styled(ch.to_string(), style)
+        })
+        .collect();
+    Line::from(spans)
+}
+
+fn build_shimmer_progress_line(width: usize, progress: f64, tick: usize) -> Line<'static> {
+    let filled = ((progress.clamp(0.0, 1.0) * width as f64).round() as usize).clamp(1, width);
+    let cycle = width + 10;
+    let comet = (tick % cycle) as isize - 5;
+    let mut spans = Vec::with_capacity(width);
+    for i in 0..width {
+        let dist = (i as isize - comet).abs();
+        let (ch, color) = if i < filled {
+            match dist {
+                0 => ("━", Color::Rgb(240, 248, 255)),
+                1 => ("━", Color::Rgb(165, 218, 255)),
+                _ => ("━", Color::Rgb(105, 178, 240)),
+            }
+        } else {
+            match dist {
+                0 => ("─", Color::Rgb(140, 185, 230)),
+                1 => ("─", Color::Rgb(78, 108, 148)),
+                _ => ("─", Color::Rgb(34, 38, 46)),
+            }
+        };
+        spans.push(Span::styled(ch, Style::default().fg(color).bg(LAUNCH_BG)));
+    }
+    Line::from(spans)
+}
+
+fn render_launch_screen(f: &mut Frame, app: &App) {
+    let area = f.area();
+    f.render_widget(
+        Block::default().style(Style::default().bg(LAUNCH_BG)),
+        area,
+    );
+
+    let frame = BROOM_FRAMES[(app.tick / 2) % BROOM_FRAMES.len()];
+    let progress = app.estimated_scan_progress();
+    let pct = (progress * 100.0).round() as u8;
+    let step = app.scan_stage_enum.step_index();
+    let total_steps = crate::scanner::ScanStage::total_steps();
+
+    let mut hero_lines: Vec<Line> = Vec::with_capacity(19);
+
+    for (idx, raw) in frame.iter().enumerate() {
+        hero_lines.push(style_broom_line(idx, raw));
+    }
+
+    hero_lines.push(Line::from(""));
+
+    let logo_style = Style::default()
+        .fg(Color::Rgb(245, 248, 255))
+        .bg(LAUNCH_BG)
+        .add_modifier(Modifier::BOLD);
+    hero_lines.push(Line::from(Span::styled("▀█▀  █▀▄  █ █", logo_style)));
+    hero_lines.push(Line::from(Span::styled(" █   █ █  ▀▄▀", logo_style)));
+    hero_lines.push(Line::from(Span::styled(" ▀   █▄▀   █ ", logo_style)));
+
+    hero_lines.push(Line::from(""));
+    hero_lines.push(build_shimmer_progress_line(32, progress, app.tick));
+    hero_lines.push(Line::from(""));
+    hero_lines.push(Line::from(vec![
+        Span::styled(
+            format!("Step {}/{} · ", step, total_steps),
+            Style::default().fg(Color::Rgb(115, 170, 225)).bg(LAUNCH_BG),
+        ),
+        Span::styled(
+            app.scan_stage.as_str(),
+            Style::default().fg(Color::Rgb(145, 152, 166)).bg(LAUNCH_BG),
+        ),
+        Span::styled(
+            format!("  {}%", pct),
+            Style::default()
+                .fg(Color::Rgb(185, 200, 220))
+                .bg(LAUNCH_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    hero_lines.push(Line::from(""));
+    if app.is_root {
+        hero_lines.push(Line::from(vec![
             Span::styled(
-                format!("  {}  ", app.spinner_char()),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                &app.scan_stage,
+                "Root access: enabled",
                 Style::default()
-                    .fg(Color::White)
+                    .fg(Color::Rgb(235, 195, 105))
+                    .bg(LAUNCH_BG)
                     .add_modifier(Modifier::BOLD),
             ),
-        ]),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  Measuring APFS blocks for /Applications, ~/Library, folders & caches...",
-            Style::default().fg(MUTED),
-        )),
-    ];
-    let block = Paragraph::new(text).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" Scanning macOS Storage ")
-            .border_style(Style::default().fg(ACCENT)),
+            Span::styled(
+                " · scanning protected system folders (takes more time)",
+                Style::default().fg(Color::Rgb(118, 126, 140)).bg(LAUNCH_BG),
+            ),
+        ]));
+    } else {
+        hero_lines.push(Line::from(vec![
+            Span::styled(
+                "Root access: none",
+                Style::default().fg(Color::Rgb(126, 134, 148)).bg(LAUNCH_BG),
+            ),
+            Span::styled(
+                " · run `sudo tdy` for full system scan (takes more time)",
+                Style::default().fg(Color::Rgb(88, 95, 108)).bg(LAUNCH_BG),
+            ),
+        ]));
+    }
+
+    let hero_height = hero_lines.len() as u16;
+    let footer_reserved = 3u16;
+    let usable_h = area.height.saturating_sub(footer_reserved);
+    let top_pad = usable_h.saturating_sub(hero_height) / 2;
+
+    let hero_area = Rect::new(
+        area.x,
+        area.y.saturating_add(top_pad),
+        area.width,
+        hero_height.min(usable_h),
     );
-    f.render_widget(block, area);
+    f.render_widget(
+        Paragraph::new(hero_lines)
+            .alignment(Alignment::Center)
+            .style(Style::default().bg(LAUNCH_BG)),
+        hero_area,
+    );
+
+    if area.height >= 4 {
+        let version_area = Rect::new(
+            area.x,
+            area.y + area.height.saturating_sub(2),
+            area.width,
+            1,
+        );
+        let version_line = Line::from(Span::styled(
+            concat!("v", env!("CARGO_PKG_VERSION")),
+            Style::default().fg(Color::Rgb(76, 82, 94)).bg(LAUNCH_BG),
+        ));
+        f.render_widget(
+            Paragraph::new(version_line)
+                .alignment(Alignment::Center)
+                .style(Style::default().bg(LAUNCH_BG)),
+            version_area,
+        );
+    }
 }
 
 fn render_apps_tab(f: &mut Frame, app: &mut App, area: Rect) {
@@ -497,6 +753,8 @@ fn render_folders_tab(f: &mut Frame, app: &mut App, area: Rect) {
                     format!("{} ", spinner),
                     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
                 )
+            } else if row.is_nested_file {
+                Span::styled("◆ ", Style::default().fg(Color::Rgb(230, 170, 90)))
             } else if row.entry.is_dir {
                 if row.is_expanded {
                     Span::styled("▾ ", Style::default().fg(ACCENT))
@@ -507,9 +765,14 @@ fn render_folders_tab(f: &mut Frame, app: &mut App, area: Rect) {
                 Span::styled("  ", Style::default().fg(MUTED))
             };
 
-            let prefix_width = tree_guide.chars().count() + 2;
+            let lock_suffix = if row.entry.denied_count > 0 { " 🔒" } else { "" };
+            let prefix_width = tree_guide.chars().count() + 2 + if lock_suffix.is_empty() { 0 } else { 3 };
             let max_name = name_col_width.saturating_sub(prefix_width).max(8);
-            let display_name = truncate_str(&row.entry.name, max_name);
+            let display_name = if row.is_nested_file {
+                truncate_start(&row.entry.name, max_name)
+            } else {
+                truncate_str(&row.entry.name, max_name)
+            };
 
             let name_style = if row.entry.is_dir {
                 if row.is_expanded {
@@ -519,6 +782,10 @@ fn render_folders_tab(f: &mut Frame, app: &mut App, area: Rect) {
                 } else {
                     Style::default().fg(Color::White)
                 }
+            } else if row.is_nested_file {
+                Style::default()
+                    .fg(Color::Rgb(230, 170, 90))
+                    .add_modifier(Modifier::ITALIC)
             } else {
                 Style::default().fg(Color::Gray)
             };
@@ -537,11 +804,15 @@ fn render_folders_tab(f: &mut Frame, app: &mut App, area: Rect) {
                 Color::Rgb(80, 170, 200)
             };
 
-            let name_cell = Cell::from(Line::from(vec![
+            let mut name_spans = vec![
                 Span::styled(tree_guide, Style::default().fg(MUTED)),
                 icon_span,
                 Span::styled(display_name, name_style),
-            ]));
+            ];
+            if !lock_suffix.is_empty() {
+                name_spans.push(Span::styled(lock_suffix, Style::default().fg(Color::Yellow)));
+            }
+            let name_cell = Cell::from(Line::from(name_spans));
 
             Row::new(vec![
                 name_cell,
@@ -554,12 +825,45 @@ fn render_folders_tab(f: &mut Frame, app: &mut App, area: Rect) {
         .collect();
 
     let breadcrumb = shorten_home(&root_path);
+    let unaccounted = app
+        .report
+        .as_ref()
+        .map(|r| r.unaccounted_bytes)
+        .unwrap_or(0);
+    let denied_total = app
+        .report
+        .as_ref()
+        .map(|r| r.permissions.total_denied_paths)
+        .unwrap_or(0);
+
     let title = if !app.folder_loading.is_empty() {
         format!(
             " {} ({}) · {} Loading... ",
             breadcrumb,
             format_bytes(root_total),
             spinner
+        )
+    } else if denied_total > 0 && unaccounted > 1_000_000_000 {
+        format!(
+            " {} ({} scanned · {} unaccounted · 🔒 {} denied · p: permissions) ",
+            breadcrumb,
+            format_bytes(root_total),
+            format_bytes(unaccounted),
+            denied_total
+        )
+    } else if denied_total > 0 {
+        format!(
+            " {} ({} · 🔒 {} denied · p: permissions) ",
+            breadcrumb,
+            format_bytes(root_total),
+            denied_total
+        )
+    } else if unaccounted > 1_000_000_000 {
+        format!(
+            " {} ({} scanned · {} purgeable/snapshots · p: info) ",
+            breadcrumb,
+            format_bytes(root_total),
+            format_bytes(unaccounted)
         )
     } else {
         format!(
@@ -1092,13 +1396,13 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
     let hints = match app.focus {
         FocusPane::Explorer => match app.active_tab {
             ActiveTab::Apps => {
-                "←/→ tabs · ↑/↓ move · d Delete App · s sort · / filter · o Finder · i AI Chat · a Audit · r rescan · q quit"
+                "←/→ tabs · ↑/↓ move · d Delete App · s sort · / filter · o Finder · p Perms · i AI Chat · r rescan · q quit"
             }
             ActiveTab::Folders => {
-                "←/→ tabs · ↑/↓ move · Enter/Space expand/collapse · Backspace collapse/up · o Finder · i AI Chat · a Audit · r rescan · q quit"
+                "←/→ tabs · ↑/↓ move · Enter expand/collapse · Backspace up · o Finder · p Perms · i AI Chat · r rescan · q quit"
             }
             ActiveTab::Caches => {
-                "←/→ tabs · ↑/↓ move · d Clear Cache · o Finder · i AI Chat · a Audit · r rescan · q quit"
+                "←/→ tabs · ↑/↓ move · d Clear Cache · o Finder · p Perms · i AI Chat · r rescan · q quit"
             }
         },
         FocusPane::AiInput => {
@@ -1360,6 +1664,155 @@ fn render_confirm_clear_cache_modal(
     f.render_widget(modal, area);
 }
 
+fn render_permissions_modal(f: &mut Frame, app: &App) {
+    let area = centered_rect(76, 72, f.area());
+    f.render_widget(Clear, area);
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "macOS System Folder Permissions & Unaccounted Space",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+
+    if let Some(report) = &app.report {
+        let fda_ok = report.permissions.has_full_disk_access;
+        let root_ok = report.permissions.is_root;
+
+        lines.push(Line::from(vec![
+            Span::styled("  Full Disk Access (TCC):  ", Style::default().fg(Color::White)),
+            if fda_ok {
+                Span::styled(
+                    "✓ Granted",
+                    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled(
+                    "✗ Not granted",
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )
+            },
+        ]));
+        if !fda_ok {
+            lines.push(Line::from(Span::styled(
+                "    Blocks ~/.Trash, ~/Library/Mail, Messages, Safari, Containers, iOS Backups.",
+                Style::default().fg(Color::Gray),
+            )));
+            lines.push(Line::from(Span::styled(
+                "    Enable your terminal in System Settings → Privacy & Security → Full Disk Access.",
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+
+        lines.push(Line::from(vec![
+            Span::styled("  Root / System Access:    ", Style::default().fg(Color::White)),
+            if root_ok {
+                Span::styled(
+                    "✓ Running as root (full system scan takes more time)",
+                    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled(
+                    "Standard user (run `sudo tdy` for root-only dirs; takes more time)",
+                    Style::default().fg(Color::Yellow),
+                )
+            },
+        ]));
+        if !root_ok {
+            lines.push(Line::from(Span::styled(
+                "    Needed for /private/var/db, /private/var/vm, other users' /var/folders, etc.",
+                Style::default().fg(Color::Gray),
+            )));
+        }
+
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("  Denied paths in scan:    ", Style::default().fg(Color::White)),
+            Span::styled(
+                format!("{}", report.permissions.total_denied_paths),
+                Style::default().fg(if report.permissions.total_denied_paths > 0 {
+                    Color::Yellow
+                } else {
+                    Color::Green
+                }),
+            ),
+        ]));
+        if report.unaccounted_bytes > 0 {
+            lines.push(Line::from(vec![
+                Span::styled("  Unaccounted disk space:  ", Style::default().fg(Color::White)),
+                Span::styled(
+                    format_bytes(report.unaccounted_bytes),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::from(Span::styled(
+                "    Usually: permission-denied folders, APFS purgeable space, or local snapshots.",
+                Style::default().fg(Color::Gray),
+            )));
+        }
+        if !report.apfs_snapshots.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled("  APFS local snapshots:    ", Style::default().fg(Color::White)),
+                Span::styled(
+                    format!("{} snapshot(s) (`tmutil listlocalsnapshots /`)", report.apfs_snapshots.len()),
+                    Style::default().fg(Color::Cyan),
+                ),
+            ]));
+        }
+
+        if !report.permissions.sample_denied_paths.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  Sample unreadable paths:",
+                Style::default().fg(MUTED),
+            )));
+            for p in report.permissions.sample_denied_paths.iter().take(6) {
+                lines.push(Line::from(Span::styled(
+                    format!("    🔒 {}", shorten_home(p)),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            "  Waiting for scan to finish...",
+            Style::default().fg(MUTED),
+        )));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(
+            "  [o / Enter] Open Full Disk Access Settings  ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("   "),
+        Span::styled(
+            "  [Esc] Close  ",
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    let modal = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Permissions & System Coverage ")
+                .border_style(Style::default().fg(ACCENT)),
+        )
+        .wrap(Wrap { trim: false });
+    f.render_widget(modal, area);
+}
+
 fn render_help_modal(f: &mut Frame) {
     let area = centered_rect(68, 70, f.area());
     f.render_widget(Clear, area);
@@ -1382,6 +1835,7 @@ fn render_help_modal(f: &mut Frame) {
         Line::from("  s / /            Sort or filter apps (Apps tab)"),
         Line::from("  Enter / Backspace  Expand/collapse nested folder tree (Big Folders tab)"),
         Line::from("  o                Reveal selected item in macOS Finder"),
+        Line::from("  p                Check Full Disk Access / system folder permissions"),
         Line::from("  r                Re-scan disk usage"),
         Line::from(""),
         Line::from("AI Chat Panel:"),

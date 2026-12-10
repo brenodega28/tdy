@@ -18,7 +18,7 @@ use ratatui::layout::Rect;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub fn run_tui(scan_root: PathBuf, pref: HarnessPreference, model: Option<String>) -> Result<()> {
     enable_raw_mode()?;
@@ -56,15 +56,47 @@ fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
 ) -> Result<()> {
-    while !app.should_quit {
-        app.poll_events();
-        terminal.draw(|f| ui::render(f, app))?;
+    let frame_duration = Duration::from_millis(80);
+    let mut last_draw = Instant::now() - frame_duration;
 
-        if event::poll(Duration::from_millis(80))? {
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => handle_key(app, key),
-                Event::Mouse(mouse) => handle_mouse(app, mouse),
-                _ => {}
+    while !app.should_quit {
+        let had_bg = app.poll_events();
+        let now = Instant::now();
+        if had_bg || now.duration_since(last_draw) >= frame_duration {
+            terminal.draw(|f| ui::render(f, app))?;
+            last_draw = now;
+        }
+
+        let wait = frame_duration
+            .saturating_sub(last_draw.elapsed())
+            .min(Duration::from_millis(40));
+        if event::poll(wait)? {
+            let mut needs_redraw = false;
+            loop {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        handle_key(app, key);
+                        needs_redraw = true;
+                    }
+                    Event::Mouse(mouse) => {
+                        if !matches!(mouse.kind, MouseEventKind::Moved) {
+                            handle_mouse(app, mouse);
+                            needs_redraw = true;
+                        }
+                    }
+                    Event::Resize(_, _) => {
+                        needs_redraw = true;
+                    }
+                    _ => {}
+                }
+                if !event::poll(Duration::ZERO)? {
+                    break;
+                }
+            }
+            if needs_redraw && !app.should_quit {
+                app.poll_events();
+                terminal.draw(|f| ui::render(f, app))?;
+                last_draw = Instant::now();
             }
         }
     }
@@ -219,6 +251,18 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             }
             return;
         }
+        ModalState::Permissions => {
+            match key.code {
+                KeyCode::Char('o') | KeyCode::Char('O') | KeyCode::Enter => {
+                    app.open_permissions_settings();
+                }
+                KeyCode::Esc | KeyCode::Char('p') | KeyCode::Char('q') => {
+                    app.modal = ModalState::None;
+                }
+                _ => {}
+            }
+            return;
+        }
         ModalState::Help => {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {
@@ -312,6 +356,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         match key.code {
             KeyCode::Char('q') => app.should_quit = true,
             KeyCode::Char('?') => app.modal = ModalState::Help,
+            KeyCode::Char('p') => app.modal = ModalState::Permissions,
             KeyCode::Esc | KeyCode::BackTab => app.focus = FocusPane::Explorer,
             KeyCode::Tab => app.cycle_focus(),
             KeyCode::Char('i') => app.focus_ai_input(),
@@ -354,6 +399,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     match key.code {
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::Char('?') => app.modal = ModalState::Help,
+        KeyCode::Char('p') => app.modal = ModalState::Permissions,
 
         // Left / Right arrows navigate between tabs!
         KeyCode::Left => app.active_tab = app.active_tab.prev(),

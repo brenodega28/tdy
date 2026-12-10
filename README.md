@@ -1,5 +1,24 @@
 <h1 align="center">tdy</h1>
 
+<div align="center">
+
+```
+           \
+            \
+             \
+              \
+             _===_    *
+            /|||||\  · +
+           /|||||||\  ·
+           '"""""""' .
+
+         ▀█▀  █▀▄  █ █
+          █   █ █  ▀▄▀
+          ▀   █▄▀   █
+```
+
+</div>
+
 <p align="center">A macOS storage analyzer for the terminal that shows what actually eats your disk — with an AI chat next to it to help you clean it safely.</p>
 
 `tdy` is a native macOS terminal app written in Rust. On the left, you browse apps with their real `~/Library` footprints, drill into big folders, and inspect developer and system caches. On the right, an AI chat panel powered by your own **Antigravity (`agy`)** or **Claude Code (`claude`)** install reads the scan, answers questions about what is safe to remove, and proposes exact shell commands. Nothing runs until you confirm it, and you can delete apps or clear caches directly from the UI.
@@ -9,7 +28,7 @@
 - **True app footprints.** Scans `/Applications` and `~/Applications`, reads each bundle's `Info.plist`, and attributes its data across `~/Library/Application Support`, `Caches`, `Containers`, `Group Containers`, `Logs`, `WebKit`, `HTTPStorages`, and `Saved Application State`.
 - **Delete apps cleanly.** Remove any app and its matched `~/Library` files straight from the Apps tab — either safely to macOS Trash via Finder or permanently, with a confirmation listing every path first.
 - **APFS-accurate accounting.** Measures physical allocated blocks (`st_blocks * 512`) and deduplicates hardlinks by inode, so sparse images and iCloud Drive cloud-only files aren't miscounted as local SSD usage.
-- **Big folders, nested tree.** Scans folders in parallel with `rayon`, sorts by size, expands subdirectories nested inline in the same panel (`Enter` / `Space`), collapses or jumps to parent (`Backspace`), and reveals any item in Finder (`o`).
+- **Big folders, nested tree.** Scans folders in parallel with `rayon`, sorts by size, expands subdirectories nested inline in the same panel (`Enter` / `Space`), collapses or jumps to parent (`Backspace`), surfaces large files (≥ 500 MB) buried inside collapsed folders (`◆`), and reveals any item in Finder (`o`).
 - **Dev and macOS caches in one place.** Automatically surfaces Xcode DerivedData, Archives, CoreSimulator, Homebrew, Cargo/Rustup, npm/pnpm/Yarn/Bun, pip/uv/Poetry, Go, Gradle/Maven, CocoaPods, Docker Desktop, Ollama/HuggingFace models, Trash, and iOS Backups — with one-key clearing using the right command for each cache.
 - **AI chat beside your tabs.** Tell the AI what you want done in plain language (*"Free up 20 GB safely"*, *"Clean my npm and brew caches"*, *"What's inside this folder?"*). It sees your scan telemetry and the item you currently have selected.
 - **Suggests and runs — only on your say-so.** AI replies come back with selectable commands tagged `SAFE`, `MOD`, or `HIGH`, plus estimated space savings. Toggle the ones you want, review the confirmation modal, and watch live results and freed disk space log right back into the chat.
@@ -66,6 +85,8 @@ tdy scan --json                    # Raw JSON scan report
 tdy analyze                        # Scan + AI summary & recommended commands
 tdy analyze --apply                # Scan + AI plan with per-command y/N prompts
 tdy harnesses                      # List detected AI harnesses
+tdy permissions --open             # Check Full Disk Access & open macOS System Settings
+sudo tdy                           # Run with root access to inspect root-only system folders
 ```
 
 | Key / Mouse | Action |
@@ -78,6 +99,7 @@ tdy harnesses                      # List detected AI harnesses
 | `s` / `/` | Cycle sort column or filter apps (Apps tab) |
 | `Enter` / `Space` / `Backspace` (or `l` / `h`) | Expand/collapse nested folders or jump to parent (Big Folders tab) |
 | `o` | Reveal selected item in macOS Finder |
+| `p` | Check Full Disk Access / system folder permissions & open System Settings |
 | `a` (or click `[a] Quick Audit`) | Ask AI for an automatic storage audit and cleanup plan |
 | `Space` / `S` / `c` | Toggle command / Select all `SAFE` / Clear selection |
 | `x` / `Ctrl+X` (or click `[x] Run`) | Confirm and execute selected AI commands |

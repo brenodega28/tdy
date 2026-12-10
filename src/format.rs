@@ -24,7 +24,7 @@ pub fn format_bytes(bytes: u64) -> String {
 
 /// Replace the user's home directory prefix with `~` for clean display.
 pub fn shorten_home(path: &Path) -> String {
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = crate::scanner::effective_home_dir() {
         if let Ok(stripped) = path.strip_prefix(&home) {
             if stripped.as_os_str().is_empty() {
                 return "~".to_string();
@@ -50,6 +50,19 @@ pub fn truncate_str(s: &str, max_chars: usize) -> String {
     let mut out: String = s.chars().take(max_chars - 1).collect();
     out.push('…');
     out
+}
+
+/// Like `truncate_str`, but keeps the end of the string (useful for paths).
+pub fn truncate_start(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let tail: String = s.chars().skip(count - (max_chars - 1)).collect();
+    format!("…{tail}")
 }
 
 /// Render a compact Unicode bar proportional to ratio in [0.0, 1.0].

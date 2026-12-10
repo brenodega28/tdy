@@ -1,4 +1,4 @@
-use crate::scanner::disk::{days_since_modified, path_disk_usage};
+use crate::scanner::disk::{days_since_modified, effective_home_dir, path_disk_usage};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -86,7 +86,7 @@ struct DiscoveredApp {
 /// and account for their associated `~/Library/*` data and caches.
 pub fn scan_apps(cancel: &AtomicBool) -> Vec<AppEntry> {
     let mut app_roots = vec![PathBuf::from("/Applications")];
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = effective_home_dir() {
         let user_apps = home.join("Applications");
         if user_apps.exists() {
             app_roots.push(user_apps);
@@ -120,7 +120,7 @@ pub fn scan_apps(cancel: &AtomicBool) -> Vec<AppEntry> {
                 }
             }
             // Add well-known nested paths (e.g. Google/Chrome, BraveSoftware/Brave-Browser)
-            if let Some(home) = dirs::home_dir() {
+            if let Some(home) = effective_home_dir() {
                 for (kind, rel) in known_nested_paths(&app) {
                     let full = home.join(rel);
                     if full.exists() && !claimed_paths.contains(&full) {
@@ -338,7 +338,7 @@ fn known_nested_paths(app: &DiscoveredApp) -> Vec<(LocationKind, &'static str)> 
 }
 
 fn index_library_dirs() -> Vec<(LocationKind, String, PathBuf)> {
-    let Some(home) = dirs::home_dir() else {
+    let Some(home) = effective_home_dir() else {
         return Vec::new();
     };
     let lib = home.join("Library");

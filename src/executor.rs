@@ -73,6 +73,16 @@ pub fn validate_command_safety(cmd: &str) -> Result<()> {
                     | "/Users/*"
                     | "/Applications"
                     | "/Applications/*"
+                    | "/Library"
+                    | "/Library/*"
+                    | "/private"
+                    | "/private/*"
+                    | "/private/var"
+                    | "/private/var/*"
+                    | "/usr"
+                    | "/usr/*"
+                    | "/opt"
+                    | "/opt/*"
                     | "~/Library"
                     | "~/Library/"
                     | "~/Library/*"
@@ -89,7 +99,7 @@ pub fn validate_command_safety(cmd: &str) -> Result<()> {
 
 /// Ensure a path is safe to delete (never a root/umbrella macOS directory).
 pub fn validate_path_deletable(path: &Path) -> Result<()> {
-    let home = dirs::home_dir();
+    let home = crate::scanner::effective_home_dir();
     let blocked_exact: Vec<PathBuf> = {
         let mut v = vec![
             PathBuf::from("/"),
@@ -200,7 +210,7 @@ pub fn cache_clear_action(cache: &CacheEntry) -> CleanupAction {
     let quoted_path = shell_single_quote(&cache.path.to_string_lossy());
     let (command, risk) = match cache.name.as_str() {
         "Homebrew Cache" => ("brew cleanup --prune=all".to_string(), RiskLevel::Safe),
-        "CoreSimulator (iOS Simulators)" => (
+        "CoreSimulator (iOS Simulators)" | "System CoreSimulator Runtimes" => (
             "xcrun simctl delete unavailable".to_string(),
             RiskLevel::Moderate,
         ),
@@ -213,7 +223,18 @@ pub fn cache_clear_action(cache: &CacheEntry) -> CleanupAction {
         "Go Module Cache" => ("go clean -modcache".to_string(), RiskLevel::Safe),
         "Go Build Cache" => ("go clean -cache".to_string(), RiskLevel::Safe),
         "CocoaPods Cache" => ("pod cache clean --all".to_string(), RiskLevel::Safe),
-        "Docker Desktop Disk Image" => ("docker system prune -af".to_string(), RiskLevel::Moderate),
+        "Docker Desktop Disk Image" | "Docker Group Container" | "OrbStack VMs & Containers" => {
+            ("docker system prune -af".to_string(), RiskLevel::Moderate)
+        }
+        "macOS Swap & Sleepimage" => (
+            "echo 'macOS swapfiles in /private/var/vm are managed by the kernel and reclaimed automatically on reboot.'".to_string(),
+            RiskLevel::Safe,
+        ),
+        "System Caches (/Library/Caches)" | "macOS Temp & App Caches (/var/folders)"
+        | "macOS Staged Updates" | "System Logs (/var/log)" => (
+            format!("find {} -mindepth 1 -maxdepth 1 -exec rm -rf {{}} +", quoted_path),
+            RiskLevel::Destructive,
+        ),
         "User Caches (All)" => (
             "find ~/Library/Caches -mindepth 1 -maxdepth 1 -not -name 'com.apple.*' -exec rm -rf {} +".to_string(),
             RiskLevel::Moderate,
@@ -310,6 +331,17 @@ pub fn reveal_in_finder(path: &Path) -> Result<()> {
     Command::new("open")
         .arg("-R")
         .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+
+/// Open macOS System Settings directly to Privacy & Security → Full Disk Access.
+pub fn open_full_disk_access_settings() -> Result<()> {
+    Command::new("open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

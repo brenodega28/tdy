@@ -1,5 +1,5 @@
 use crate::format::{format_bytes, shorten_home};
-use crate::scanner::ScanReport;
+use crate::scanner::{ScanReport, effective_home_dir};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -238,7 +238,7 @@ fn find_binary(name: &str) -> Option<PathBuf> {
         PathBuf::from(format!("/opt/homebrew/bin/{}", name)),
         PathBuf::from(format!("/usr/local/bin/{}", name)),
     ];
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = effective_home_dir() {
         candidates.push(home.join(".local/bin").join(name));
         candidates.push(home.join(".claude/local").join(name));
     }
@@ -412,10 +412,11 @@ impl AiHarness for ClaudeHarness {
 pub const INITIAL_SUGGESTIONS_PROMPT: &str = "\
 The initial macOS storage scan just finished. Proactively review the scan telemetry and suggest \
 concrete things the user can clean up or investigate, specifically looking for:
-- Trash (if non-empty) and large regenerable developer/system caches
+- Trash (if non-empty) and large regenerable developer/system caches (including system /Library/Developer/CoreSimulator, /Library/Caches, Docker/OrbStack, APFS local snapshots if present)
 - Potentially unused or rarely used apps (e.g., large apps with old last-active timestamps or heavy caches)
 - Unused/stale folders, old downloads, or leftover/orphaned directories
-- Strange, unexpected, or unusually large folders in the user's home directory or ~/Library
+- Strange, unexpected, or unusually large folders in the user's home directory, /Library, /opt, or /private/var
+- If significant space is unaccounted for due to missing Full Disk Access or non-root access, briefly note that the user can press `p` for Full Disk Access or run `sudo tdy`
 
 Organize `reply` into concise, scannable bullet points citing specific names and sizes, and populate \
 `actions` with concrete commands the user can approve (mark regenerable caches `safe`, Trash/stale \
@@ -433,14 +434,31 @@ fn format_age_tag(days: Option<u64>, label: &str) -> String {
 
 fn append_scan_telemetry(out: &mut String, report: &ScanReport) {
     out.push_str(&format!(
-        "## Disk Overview ({})\n- Total: {} ({} bytes)\n- Used: {} ({:.1}%)\n- Available: {}\n\n",
+        "## Disk Overview ({})\n- Total: {} ({} bytes)\n- Used: {} ({:.1}%)\n- Available: {}\n- Permissions: Full Disk Access={}, root={}, denied_paths={}\n",
         report.disk.mount_point.display(),
         format_bytes(report.disk.total_bytes),
         report.disk.total_bytes,
         format_bytes(report.disk.used_bytes),
         report.disk.used_percent(),
         format_bytes(report.disk.available_bytes),
+        report.permissions.has_full_disk_access,
+        report.permissions.is_root,
+        report.permissions.total_denied_paths,
     ));
+    if report.unaccounted_bytes > 0 {
+        out.push_str(&format!(
+            "- Unaccounted used space: {} (permission-denied folders, APFS purgeable space, or local snapshots)\n",
+            format_bytes(report.unaccounted_bytes),
+        ));
+    }
+    if !report.apfs_snapshots.is_empty() {
+        out.push_str(&format!(
+            "- APFS Local Snapshots ({}): {}\n",
+            report.apfs_snapshots.len(),
+            report.apfs_snapshots.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
+        ));
+    }
+    out.push('\n');
 
     out.push_str("## Top macOS Applications (with ~/Library data & caches)\n");
     for app in report.apps.iter().take(20) {
@@ -485,13 +503,19 @@ fn append_scan_telemetry(out: &mut String, report: &ScanReport) {
         shorten_home(&report.scan_root)
     ));
     for folder in report.folders.iter().take(25) {
+        let denied_tag = if folder.denied_count > 0 {
+            format!(" | denied={}", folder.denied_count)
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "- {} | {} ({} B) | {} files{}\n",
+            "- {} | {} ({} B) | {} files{}{}\n",
             shorten_home(&folder.path),
             format_bytes(folder.bytes),
             folder.bytes,
             folder.file_count,
             format_age_tag(folder.last_modified_days, "modified"),
+            denied_tag,
         ));
     }
 

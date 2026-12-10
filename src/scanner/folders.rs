@@ -1,4 +1,7 @@
-use crate::scanner::disk::{days_since_modified, path_disk_usage};
+use crate::scanner::disk::{
+    LargeFile, days_since_modified, effective_home_dir, path_disk_usage,
+    path_disk_usage_detailed, push_large_file,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -13,6 +16,31 @@ pub struct FolderEntry {
     pub is_dir: bool,
     #[serde(default)]
     pub last_modified_days: Option<u64>,
+    #[serde(default)]
+    pub denied_count: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub large_files: Vec<LargeFile>,
+}
+
+/// Largest files found anywhere beneath `children`, including the children that are files themselves.
+pub fn largest_files_within(children: &[FolderEntry]) -> Vec<LargeFile> {
+    let mut top = Vec::new();
+    for child in children {
+        if child.is_dir {
+            for file in &child.large_files {
+                push_large_file(&mut top, file.clone());
+            }
+        } else {
+            push_large_file(
+                &mut top,
+                LargeFile {
+                    path: child.path.clone(),
+                    bytes: child.bytes,
+                },
+            );
+        }
+    }
+    top
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,6 +194,24 @@ const KNOWN_MACOS_CACHES: &[KnownCacheSpec] = &[
         note: "Docker VM disk; prune with `docker system prune -af`",
     },
     KnownCacheSpec {
+        name: "Docker Group Container",
+        category: "Containers",
+        rel_path: "Library/Group Containers/group.com.docker",
+        note: "Docker Desktop shared container data; prune with `docker system prune -af`",
+    },
+    KnownCacheSpec {
+        name: "OrbStack VMs & Containers",
+        category: "Containers",
+        rel_path: ".orbstack",
+        note: "OrbStack Linux VMs & Docker images; prune via `docker system prune -af` or OrbStack",
+    },
+    KnownCacheSpec {
+        name: "Colima Container VMs",
+        category: "Containers",
+        rel_path: ".colima",
+        note: "Colima container VM disk images",
+    },
+    KnownCacheSpec {
         name: "HuggingFace Cache",
         category: "AI Models",
         rel_path: ".cache/huggingface",
@@ -221,14 +267,72 @@ const KNOWN_MACOS_CACHES: &[KnownCacheSpec] = &[
     },
 ];
 
+const KNOWN_SYSTEM_CACHES: &[KnownCacheSpec] = &[
+    KnownCacheSpec {
+        name: "System CoreSimulator Runtimes",
+        category: "Developer",
+        rel_path: "/Library/Developer/CoreSimulator",
+        note: "System-wide Xcode simulator images; manage with `xcrun simctl runtime list`",
+    },
+    KnownCacheSpec {
+        name: "System Caches (/Library/Caches)",
+        category: "System",
+        rel_path: "/Library/Caches",
+        note: "System-wide caches shared across macOS services (may require sudo)",
+    },
+    KnownCacheSpec {
+        name: "macOS Staged Updates",
+        category: "System",
+        rel_path: "/Library/Updates",
+        note: "Downloaded macOS software update payloads",
+    },
+    KnownCacheSpec {
+        name: "macOS Swap & Sleepimage",
+        category: "System",
+        rel_path: "/private/var/vm",
+        note: "Virtual memory swapfiles & sleepimage; automatically reclaimed on reboot",
+    },
+    KnownCacheSpec {
+        name: "macOS Temp & App Caches (/var/folders)",
+        category: "System",
+        rel_path: "/private/var/folders",
+        note: "macOS per-user temporary files & caches; safe items cleared on reboot",
+    },
+    KnownCacheSpec {
+        name: "System Logs (/var/log)",
+        category: "System",
+        rel_path: "/private/var/log",
+        note: "System daemon & diagnostic log files",
+    },
+];
+
 /// Scan immediate children (directories & files) of `root` in parallel and sort by size descending.
 pub fn scan_folder_children(root: &Path, cancel: &AtomicBool) -> Vec<FolderEntry> {
-    let Ok(rd) = std::fs::read_dir(root) else {
-        return Vec::new();
+    scan_folder_children_with_denied(root, cancel).0
+}
+
+/// Scan immediate children of `root` and also return sample paths that failed with PermissionDenied.
+pub fn scan_folder_children_with_denied(
+    root: &Path,
+    cancel: &AtomicBool,
+) -> (Vec<FolderEntry>, Vec<PathBuf>) {
+    let rd = match std::fs::read_dir(root) {
+        Ok(rd) => rd,
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                return (Vec::new(), vec![root.to_path_buf()]);
+            }
+            return (Vec::new(), Vec::new());
+        }
     };
 
-    let skip_root_names: &[&str] = if root == Path::new("/") {
-        &["dev", "Volumes", "System", "cores", "net", "home"]
+    let skip_names: &[&str] = if root == Path::new("/") {
+        &[
+            "dev", "Volumes", "cores", "net", "home", ".vol", ".nofollow", ".resolve",
+        ]
+    } else if root == Path::new("/System") {
+        // Avoid double-counting `/System/Volumes/Data` (firmlinked at /Users, /Applications, /Library, etc.)
+        &["Volumes"]
     } else {
         &[]
     };
@@ -241,42 +345,62 @@ pub fn scan_folder_children(root: &Path, cancel: &AtomicBool) -> Vec<FolderEntry
                 return None;
             }
             let name = entry.file_name().to_string_lossy().to_string();
-            if skip_root_names.contains(&name.as_str()) {
+            if skip_names.contains(&name.as_str()) {
                 return None;
             }
             Some((name, entry.path(), ft.is_dir()))
         })
         .collect();
 
-    let mut results: Vec<FolderEntry> = items
+    let raw_results: Vec<(FolderEntry, Vec<PathBuf>)> = items
         .into_par_iter()
         .filter_map(|(name, path, is_dir)| {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            let (bytes, file_count) = path_disk_usage(&path, cancel);
-            if bytes == 0 {
+            let stats = path_disk_usage_detailed(&path, cancel);
+            if stats.bytes == 0 && stats.denied_count == 0 {
                 return None;
             }
             let last_modified_days = days_since_modified(&path);
-            Some(FolderEntry {
-                name,
-                path,
-                bytes,
-                file_count,
-                is_dir,
-                last_modified_days,
-            })
+            Some((
+                FolderEntry {
+                    name,
+                    path,
+                    bytes: stats.bytes,
+                    file_count: stats.file_count,
+                    is_dir,
+                    last_modified_days,
+                    denied_count: stats.denied_count,
+                    large_files: stats.large_files,
+                },
+                stats.sample_denied,
+            ))
         })
         .collect();
 
+    let mut results = Vec::with_capacity(raw_results.len());
+    let mut sample_denied = Vec::new();
+    for (entry, denied) in raw_results {
+        results.push(entry);
+        for p in denied {
+            if sample_denied.len() < 12 && !sample_denied.contains(&p) {
+                sample_denied.push(p);
+            }
+        }
+    }
+
     results.sort_by(|a, b| b.bytes.cmp(&a.bytes));
-    results
+    (results, sample_denied)
 }
 
-/// Scan notable high-impact subdirectories inside `~/Library` and top large folders
+/// Scan notable high-impact subdirectories inside system folders, `~/Library`, and top large folders
 /// so the AI has concrete leaf-level visibility for recommendations.
-pub fn scan_notable_subfolders(root: &Path, top_folders: &[FolderEntry], cancel: &AtomicBool) -> Vec<FolderEntry> {
+pub fn scan_notable_subfolders(
+    root: &Path,
+    top_folders: &[FolderEntry],
+    cancel: &AtomicBool,
+) -> Vec<FolderEntry> {
     let mut sub_roots: Vec<PathBuf> = top_folders
         .iter()
         .filter(|f| f.is_dir && f.bytes >= 500_000_000) // >= 500 MB
@@ -284,18 +408,30 @@ pub fn scan_notable_subfolders(root: &Path, top_folders: &[FolderEntry], cancel:
         .map(|f| f.path.clone())
         .collect();
 
-    // Always inspect ~/Library/Application Support and ~/Library/Caches children if home is root
-    if let Some(home) = dirs::home_dir() {
-        if root == home {
-            for extra in [
+    let mut extras = Vec::new();
+    if root == Path::new("/") {
+        extras.extend([
+            PathBuf::from("/Library/Developer"),
+            PathBuf::from("/Library/Application Support"),
+            PathBuf::from("/Library/Caches"),
+            PathBuf::from("/private/var"),
+            PathBuf::from("/opt"),
+        ]);
+    }
+    if let Some(home) = effective_home_dir() {
+        if root == home || root == Path::new("/") {
+            extras.extend([
+                home.clone(),
                 home.join("Library/Application Support"),
                 home.join("Library/Caches"),
                 home.join("Library/Developer"),
-            ] {
-                if extra.exists() && !sub_roots.contains(&extra) {
-                    sub_roots.push(extra);
-                }
-            }
+            ]);
+        }
+    }
+
+    for extra in extras {
+        if extra.exists() && !sub_roots.contains(&extra) {
+            sub_roots.push(extra);
         }
     }
 
@@ -315,27 +451,29 @@ pub fn scan_notable_subfolders(root: &Path, top_folders: &[FolderEntry], cancel:
 
     all_subs.sort_by(|a, b| b.bytes.cmp(&a.bytes));
     all_subs.dedup_by(|a, b| a.path == b.path);
-    all_subs.truncate(30);
+    all_subs.truncate(35);
     all_subs
 }
 
-/// Scan known macOS & developer cache locations in parallel.
+/// Scan known macOS & developer cache locations (both user and system) in parallel.
 pub fn scan_known_caches(cancel: &AtomicBool) -> Vec<CacheEntry> {
-    let Some(home) = dirs::home_dir() else {
-        return Vec::new();
-    };
+    let mut existing: Vec<(&KnownCacheSpec, PathBuf)> = Vec::new();
 
-    let existing: Vec<(&KnownCacheSpec, PathBuf)> = KNOWN_MACOS_CACHES
-        .iter()
-        .filter_map(|spec| {
+    if let Some(home) = effective_home_dir() {
+        for spec in KNOWN_MACOS_CACHES {
             let p = home.join(spec.rel_path);
             if p.exists() {
-                Some((spec, p))
-            } else {
-                None
+                existing.push((spec, p));
             }
-        })
-        .collect();
+        }
+    }
+
+    for spec in KNOWN_SYSTEM_CACHES {
+        let p = PathBuf::from(spec.rel_path);
+        if p.exists() {
+            existing.push((spec, p));
+        }
+    }
 
     let mut entries: Vec<CacheEntry> = existing
         .into_par_iter()

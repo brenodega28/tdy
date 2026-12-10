@@ -20,6 +20,7 @@ fn main() -> Result<()> {
             cli::run_harnesses_cmd();
             Ok(())
         }
+        Some(Commands::Permissions { open }) => cli::run_permissions_cmd(open),
         Some(Commands::Scan { json }) => cli::run_scan_cmd(&root, cli.top, json),
         Some(Commands::Analyze { json, apply }) => {
             cli::run_analyze_cmd(&root, harness_pref, cli.model.as_deref(), json, apply)

@@ -1,7 +1,7 @@
-use crate::executor::execute_action;
+use crate::executor::{execute_action, open_full_disk_access_settings};
 use crate::format::{format_bytes, shorten_home, truncate_str};
 use crate::harness::{HarnessPreference, detect_harnesses, resolve_harness};
-use crate::scanner::{ScanReport, run_full_scan};
+use crate::scanner::{ScanReport, list_apfs_local_snapshots, probe_permissions, run_full_scan};
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::{self, Write};
@@ -32,7 +32,7 @@ impl From<HarnessArg> for HarnessPreference {
     about = "macOS storage space analyzer with AI-powered cleanup via Antigravity or Claude Code"
 )]
 pub struct Cli {
-    /// Root directory for big-folders scan (defaults to $HOME)
+    /// Root directory for big-folders scan (defaults to `/` to include system & user folders)
     #[arg(short, long, global = true)]
     pub path: Option<PathBuf>,
 
@@ -71,15 +71,64 @@ pub enum Commands {
     },
     /// Detect installed AI harnesses (agy / claude)
     Harnesses,
+    /// Check macOS Full Disk Access and root permissions for scanning system folders
+    Permissions {
+        /// Open macOS System Settings directly to Privacy & Security → Full Disk Access
+        #[arg(long)]
+        open: bool,
+    },
 }
 
 impl Cli {
     pub fn resolved_root(&self) -> PathBuf {
-        self.path
-            .clone()
-            .or_else(dirs::home_dir)
-            .unwrap_or_else(|| PathBuf::from("/"))
+        self.path.clone().unwrap_or_else(|| PathBuf::from("/"))
     }
+}
+
+pub fn run_permissions_cmd(open_settings: bool) -> Result<()> {
+    let perms = probe_permissions();
+    let snapshots = list_apfs_local_snapshots();
+
+    println!("macOS Storage Scan Permissions:");
+    println!(
+        "  • Full Disk Access (TCC):  {}",
+        if perms.has_full_disk_access {
+            "Granted ✓"
+        } else {
+            "Not granted ✗ (blocks ~/.Trash, ~/Library/Mail, Messages, Safari, Containers, iOS Backups)"
+        }
+    );
+    println!(
+        "  • Root / System Access:    {}",
+        if perms.is_root {
+            "Running as root ✓ (full system scan takes more time)"
+        } else {
+            "Standard user (run `sudo tdy` to read root-only system dirs like /private/var/db & /private/var/vm; takes more time)"
+        }
+    );
+    if !snapshots.is_empty() {
+        println!(
+            "  • APFS Local Snapshots:    {} snapshot(s) holding disk blocks (`tmutil listlocalsnapshots /`)",
+            snapshots.len()
+        );
+    }
+
+    if !perms.has_full_disk_access {
+        println!(
+            "\nTo grant Full Disk Access:\n  1. Open System Settings → Privacy & Security → Full Disk Access\n  2. Enable your terminal app (e.g. Terminal, iTerm2, Ghostty, Cursor, VS Code)\n  3. Restart your terminal and re-run `tdy`"
+        );
+        if open_settings {
+            open_full_disk_access_settings()?;
+            println!("\nOpened System Settings → Privacy & Security → Full Disk Access.");
+        } else {
+            println!("\nTip: run `tdy permissions --open` (or press `p` inside `tdy`) to open System Settings directly.");
+        }
+    } else if open_settings {
+        open_full_disk_access_settings()?;
+        println!("\nOpened System Settings → Privacy & Security → Full Disk Access.");
+    }
+
+    Ok(())
 }
 
 pub fn run_harnesses_cmd() {
@@ -276,12 +325,38 @@ fn print_scan_report(report: &ScanReport, top: usize) {
     println!("  {:<42} {:>10} {:>10}", "Path", "Size", "Files");
     println!("  {}", "─".repeat(66));
     for folder in report.folders.iter().take(top) {
+        let lock = if folder.denied_count > 0 { " 🔒" } else { "" };
         println!(
-            "  {:<42} {:>10} {:>10}",
+            "  {:<42} {:>10} {:>10}{}",
             truncate_str(&shorten_home(&folder.path), 42),
             format_bytes(folder.bytes),
             folder.file_count,
+            lock,
         );
+    }
+
+    if report.unaccounted_bytes > 1_000_000_000 || report.permissions.total_denied_paths > 0 {
+        println!(
+            "\nPermissions & Unaccounted Space:\n  • Full Disk Access: {} | Root: {} | Denied paths: {}",
+            if report.permissions.has_full_disk_access { "yes" } else { "NO" },
+            if report.permissions.is_root { "yes" } else { "no" },
+            report.permissions.total_denied_paths,
+        );
+        if report.unaccounted_bytes > 0 {
+            println!(
+                "  • Unaccounted disk usage: {} (permission-denied system/TCC dirs, APFS purgeable space, or snapshots)",
+                format_bytes(report.unaccounted_bytes)
+            );
+        }
+        if !report.apfs_snapshots.is_empty() {
+            println!(
+                "  • APFS local snapshots: {} (`tmutil listlocalsnapshots /`)",
+                report.apfs_snapshots.len()
+            );
+        }
+        if !report.permissions.has_full_disk_access || !report.permissions.is_root {
+            println!("  • Tip: run `tdy permissions --open` for Full Disk Access, or `sudo tdy` for system folders.");
+        }
     }
 
     if !report.caches.is_empty() {
